@@ -78,7 +78,7 @@ public sealed class AnonymousNoAuthProviderEndpointTests
                 {
                     services.AddRouting();
                     services.AddAuthorization();
-                    // AddPortaCore ONLY - no AddPortaAuthentication / AddPortaOidcAuth / custom
+                    // AddPortaCore ONLY - no AddPortaAuthentication / custom
                     // provider. This is the README "Minimal Setup (No Auth)" shape.
                     services.AddPortaCore();
                     services.AddScoped<DefaultRawForwardTransformer>();

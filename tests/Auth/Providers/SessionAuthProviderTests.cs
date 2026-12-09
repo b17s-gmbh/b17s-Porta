@@ -24,7 +24,7 @@ public sealed class SessionAuthProviderTests
         var apiTokens = new NoopApiTokenService();
         var fakeAuth = new FakeAuthenticationService(AuthenticateResult.NoResult());
         var http = BuildHttpContext(fakeAuth);
-        var sut = new SessionAuthProvider(refreshSvc, new ThrowingTokenRefresh(), apiTokens, NullLogger<SessionAuthProvider>.Instance);
+        var sut = new SessionAuthProvider(refreshSvc, apiTokens, NullLogger<SessionAuthProvider>.Instance);
 
         var result = await sut.GetAuthContextAsync(http, TestContext.Current.CancellationToken);
 
@@ -54,7 +54,7 @@ public sealed class SessionAuthProviderTests
 
         var fakeAuth = new FakeAuthenticationService(AuthenticateResult.Success(ticket));
         var http = BuildHttpContext(fakeAuth);
-        var sut = new SessionAuthProvider(refreshSvc, new ThrowingTokenRefresh(), apiTokens, NullLogger<SessionAuthProvider>.Instance);
+        var sut = new SessionAuthProvider(refreshSvc, apiTokens, NullLogger<SessionAuthProvider>.Instance);
 
         var result = await sut.GetAuthContextAsync(http, TestContext.Current.CancellationToken);
 
@@ -90,7 +90,7 @@ public sealed class SessionAuthProviderTests
 
         var fakeAuth = new FakeAuthenticationService(AuthenticateResult.Success(ticket));
         var http = BuildHttpContext(fakeAuth);
-        var sut = new SessionAuthProvider(refreshSvc, new ThrowingTokenRefresh(), apiTokens, NullLogger<SessionAuthProvider>.Instance);
+        var sut = new SessionAuthProvider(refreshSvc, apiTokens, NullLogger<SessionAuthProvider>.Instance);
 
         var result = await sut.GetAuthContextAsync(http, TestContext.Current.CancellationToken);
 
@@ -122,7 +122,7 @@ public sealed class SessionAuthProviderTests
 
         var fakeAuth = new FakeAuthenticationService(AuthenticateResult.Success(ticket));
         var http = BuildHttpContext(fakeAuth);
-        var sut = new SessionAuthProvider(refreshSvc, new ThrowingTokenRefresh(), apiTokens, NullLogger<SessionAuthProvider>.Instance);
+        var sut = new SessionAuthProvider(refreshSvc, apiTokens, NullLogger<SessionAuthProvider>.Instance);
 
         var result = await sut.GetAuthContextAsync(http, TestContext.Current.CancellationToken);
 
@@ -147,7 +147,7 @@ public sealed class SessionAuthProviderTests
         var preRefresh = MakeTicket("user-1", refresh: "old-refresh", expiresAt: "2099-01-01T00:00:00Z");
         var fakeAuth = new FakeAuthenticationService(AuthenticateResult.Success(preRefresh));
         var http = BuildHttpContext(fakeAuth);
-        var sut = new SessionAuthProvider(refreshSvc, new ThrowingTokenRefresh(), new NoopApiTokenService(), NullLogger<SessionAuthProvider>.Instance);
+        var sut = new SessionAuthProvider(refreshSvc, new NoopApiTokenService(), NullLogger<SessionAuthProvider>.Instance);
 
         var result = await sut.GetAuthContextAsync(http, TestContext.Current.CancellationToken);
 
@@ -180,7 +180,7 @@ public sealed class SessionAuthProviderTests
         var ticket = new AuthenticationTicket(principal, properties, CookieAuthenticationDefaults.AuthenticationScheme);
         var fakeAuth = new FakeAuthenticationService(AuthenticateResult.Success(ticket));
         var http = BuildHttpContext(fakeAuth);
-        var sut = new SessionAuthProvider(refreshSvc, new ThrowingTokenRefresh(), new NoopApiTokenService(), NullLogger<SessionAuthProvider>.Instance);
+        var sut = new SessionAuthProvider(refreshSvc, new NoopApiTokenService(), NullLogger<SessionAuthProvider>.Instance);
 
         var result = await sut.GetAuthContextAsync(http, TestContext.Current.CancellationToken);
 
@@ -192,52 +192,105 @@ public sealed class SessionAuthProviderTests
     {
         // Bare context with no refresh token must short-circuit - calling the IdP without
         // a refresh token would result in an invalid_grant 400 and waste a round trip.
-        var tokenRefresh = new RecordingTokenRefresh();
-        var sut = new SessionAuthProvider(new ThrowingAccessTokenRefresh(), tokenRefresh, new NoopApiTokenService(), NullLogger<SessionAuthProvider>.Instance);
+        var forced = new ForcedRefresh();
+        var sut = NewRefreshSut(forced, new DefaultHttpContext());
 
         var refreshed = await sut.RefreshAsync(new AuthenticationContext(), TestContext.Current.CancellationToken);
 
         Assert.Null(refreshed);
-        Assert.Equal(0, tokenRefresh.Calls);
+        Assert.Equal(0, forced.Calls);
     }
 
     [Fact]
-    public async Task RefreshAsync_ServiceReturnsNull_ReturnsNull()
+    public async Task RefreshAsync_OutsideOfARequest_ReturnsNull_WithoutConsumingTheRefreshToken()
     {
-        var tokenRefresh = new RecordingTokenRefresh { Response = null };
-        var sut = new SessionAuthProvider(new ThrowingAccessTokenRefresh(), tokenRefresh, new NoopApiTokenService(), NullLogger<SessionAuthProvider>.Instance);
+        // With refresh-token rotation, a grant whose result cannot be written back to the session
+        // leaves the session holding a dead refresh token. No request, no write-back, no grant.
+        var forced = new ForcedRefresh();
+        var sut = NewRefreshSut(forced, httpContext: null);
 
         var refreshed = await sut.RefreshAsync(
-            new AuthenticationContext { RefreshToken = "rt" },
+            new AuthenticationContext { AccessToken = "old", RefreshToken = "rt" },
             TestContext.Current.CancellationToken);
 
         Assert.Null(refreshed);
-        Assert.Equal(1, tokenRefresh.Calls);
+        Assert.Equal(0, forced.Calls);
+    }
+
+    [Fact]
+    public async Task RefreshAsync_GoesThroughThePersistingRefreshService_WithTheStaleToken()
+    {
+        var http = new DefaultHttpContext();
+        var forced = new ForcedRefresh
+        {
+            Result = AccessTokenResult.FromTicket("new-access", "new-refresh", "new-id", new DateTimeOffset(2026, 5, 20, 13, 0, 0, TimeSpan.Zero)),
+        };
+        var sut = NewRefreshSut(forced, http);
+
+        await sut.RefreshAsync(
+            new AuthenticationContext { AccessToken = "old", RefreshToken = "rt" },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, forced.Calls);
+        Assert.Same(http, forced.LastContext);
+        Assert.Equal("old", forced.LastStaleToken);
+    }
+
+    [Fact]
+    public async Task RefreshAsync_TokenUnchanged_ReturnsNull()
+    {
+        // The refresh service hands back the token it started with when the IdP is unreachable.
+        var forced = new ForcedRefresh { Result = AccessTokenResult.FromToken("old") };
+        var sut = NewRefreshSut(forced, new DefaultHttpContext());
+
+        var refreshed = await sut.RefreshAsync(
+            new AuthenticationContext { AccessToken = "old", RefreshToken = "rt" },
+            TestContext.Current.CancellationToken);
+
+        Assert.Null(refreshed);
+        Assert.Equal(1, forced.Calls);
+    }
+
+    [Fact]
+    public async Task RefreshAsync_FallbackOlderThanTheCurrentToken_ReturnsNull()
+    {
+        // The token was rotated earlier in this request (current is T2), the request's cached
+        // ticket still holds T1, and the refresh did not take place (lock timeout): T1 differs
+        // from T2 but is no refresh.
+        var forced = new ForcedRefresh { Result = AccessTokenResult.Fallback("T1") };
+        var sut = NewRefreshSut(forced, new DefaultHttpContext());
+
+        var refreshed = await sut.RefreshAsync(
+            new AuthenticationContext { AccessToken = "T2", RefreshToken = "rt2" },
+            TestContext.Current.CancellationToken);
+
+        Assert.Null(refreshed);
+        Assert.Equal(1, forced.Calls);
+    }
+
+    [Fact]
+    public async Task RefreshAsync_SessionTerminated_ReturnsNull()
+    {
+        var forced = new ForcedRefresh { Result = AccessTokenResult.SignedOut() };
+        var sut = NewRefreshSut(forced, new DefaultHttpContext());
+
+        var refreshed = await sut.RefreshAsync(
+            new AuthenticationContext { AccessToken = "old", RefreshToken = "rt" },
+            TestContext.Current.CancellationToken);
+
+        Assert.Null(refreshed);
     }
 
     [Fact]
     public async Task RefreshAsync_SuccessfulResponse_RebuildsContextWithRotatedTokens()
     {
-        var tokenRefresh = new RecordingTokenRefresh
-        {
-            Response = new TokenExchangeResponse
-            {
-                AccessToken = "new-access",
-                RefreshToken = "new-refresh",
-                IdToken = "new-id",
-                ExpiresIn = 3600,
-            },
-        };
-        var fakeClock = new FakeTimeProvider(new DateTimeOffset(2026, 5, 20, 12, 0, 0, TimeSpan.Zero));
-        var sut = new SessionAuthProvider(
-            new ThrowingAccessTokenRefresh(),
-            tokenRefresh,
-            new NoopApiTokenService(),
-            NullLogger<SessionAuthProvider>.Instance,
-            fakeClock);
+        var expiresAt = new DateTimeOffset(2026, 5, 20, 13, 0, 0, TimeSpan.Zero);
+        var forced = new ForcedRefresh { Result = AccessTokenResult.FromTicket("new-access", "new-refresh", "new-id", expiresAt) };
+        var sut = NewRefreshSut(forced, new DefaultHttpContext());
 
         var current = new AuthenticationContext
         {
+            AccessToken = "old",
             RefreshToken = "rt",
             Claims = new Dictionary<string, string[]> { ["sub"] = ["user-9"] },
             Headers = new Dictionary<string, string> { ["X-Tenant"] = "acme" },
@@ -250,7 +303,7 @@ public sealed class SessionAuthProviderTests
         Assert.Equal("new-access", refreshed!.AccessToken);
         Assert.Equal("new-refresh", refreshed.RefreshToken);
         Assert.Equal("new-id", refreshed.IdToken);
-        Assert.Equal(new DateTimeOffset(2026, 5, 20, 13, 0, 0, TimeSpan.Zero), refreshed.ExpiresAt);
+        Assert.Equal(expiresAt, refreshed.ExpiresAt);
         Assert.Equal("user-9", refreshed.Claims["sub"][0]);
         Assert.Equal("acme", refreshed.Headers["X-Tenant"]);
         Assert.Equal("tok-1", refreshed.ServiceTokens["orders"]);
@@ -262,28 +315,44 @@ public sealed class SessionAuthProviderTests
     }
 
     [Fact]
+    public async Task RefreshAsync_ResultWithoutRefreshToken_DoesNotCarryTheOldOneForward()
+    {
+        // A refresh service that reports the access token only (the interface default) gives no
+        // word on the refresh token. The old one may be rotated out, so it must not survive.
+        var forced = new ForcedRefresh { Result = AccessTokenResult.FromToken("new-access") };
+        var sut = NewRefreshSut(forced, new DefaultHttpContext());
+
+        var refreshed = await sut.RefreshAsync(
+            new AuthenticationContext { AccessToken = "old", RefreshToken = "rt" },
+            TestContext.Current.CancellationToken);
+
+        Assert.NotNull(refreshed);
+        Assert.Null(refreshed!.RefreshToken);
+    }
+
+    [Fact]
     public async Task RefreshAsync_Canceled_PropagatesInsteadOfReturningNull()
     {
         // Documented provider contract: cooperative cancellation propagates. It must not be
         // laundered into the "refresh failed" null that callers treat as a transient IdP error.
         using var cts = new CancellationTokenSource();
         cts.Cancel();
-        var tokenRefresh = new RecordingTokenRefresh { Throws = new OperationCanceledException() };
-        var sut = new SessionAuthProvider(new ThrowingAccessTokenRefresh(), tokenRefresh, new NoopApiTokenService(), NullLogger<SessionAuthProvider>.Instance);
+        var forced = new ForcedRefresh { Throws = new OperationCanceledException() };
+        var sut = NewRefreshSut(forced, new DefaultHttpContext());
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => sut.RefreshAsync(new AuthenticationContext { RefreshToken = "rt" }, cts.Token));
+            () => sut.RefreshAsync(new AuthenticationContext { AccessToken = "old", RefreshToken = "rt" }, cts.Token));
     }
 
     [Fact]
     public async Task RefreshAsync_ServiceThrows_SwallowsAndReturnsNull()
     {
         // Provider catches and logs; a transient IdP outage must not propagate as a 500.
-        var tokenRefresh = new RecordingTokenRefresh { Throws = new HttpRequestException("idp down") };
-        var sut = new SessionAuthProvider(new ThrowingAccessTokenRefresh(), tokenRefresh, new NoopApiTokenService(), NullLogger<SessionAuthProvider>.Instance);
+        var forced = new ForcedRefresh { Throws = new HttpRequestException("idp down") };
+        var sut = NewRefreshSut(forced, new DefaultHttpContext());
 
         var refreshed = await sut.RefreshAsync(
-            new AuthenticationContext { RefreshToken = "rt" },
+            new AuthenticationContext { AccessToken = "old", RefreshToken = "rt" },
             TestContext.Current.CancellationToken);
 
         Assert.Null(refreshed);
@@ -295,7 +364,7 @@ public sealed class SessionAuthProviderTests
         var apiTokens = new RecordingApiTokenService();
         var fakeAuth = new FakeAuthenticationService(AuthenticateResult.NoResult());
         var http = BuildHttpContext(fakeAuth);
-        var sut = new SessionAuthProvider(new ThrowingAccessTokenRefresh(), new ThrowingTokenRefresh(), apiTokens, NullLogger<SessionAuthProvider>.Instance);
+        var sut = new SessionAuthProvider(new ThrowingAccessTokenRefresh(), apiTokens, NullLogger<SessionAuthProvider>.Instance);
 
         await sut.InvalidateAsync(http, TestContext.Current.CancellationToken);
 
@@ -372,34 +441,29 @@ public sealed class SessionAuthProviderTests
         public Task<string?> ForceRefreshAsync(HttpContext context, string? staleAccessToken = null) => throw new InvalidOperationException("must not be called");
     }
 
-    private sealed class RecordingTokenRefresh : ITokenRefreshService
+    private static SessionAuthProvider NewRefreshSut(ForcedRefresh forced, HttpContext? httpContext) =>
+        new(forced, new NoopApiTokenService(), NullLogger<SessionAuthProvider>.Instance, new HttpContextAccessor { HttpContext = httpContext });
+
+    private sealed class ForcedRefresh : IAccessTokenRefreshService
     {
-        public int Calls { get; private set; }
-        public TokenExchangeResponse? Response { get; set; }
+        public AccessTokenResult Result { get; set; }
         public Exception? Throws { get; set; }
+        public int Calls { get; private set; }
+        public HttpContext? LastContext { get; private set; }
+        public string? LastStaleToken { get; private set; }
 
-        public Task<RefreshTokenResult> RefreshAsync(string refreshToken, TokenRefreshOptions options, CancellationToken cancellationToken = default)
+        public Task<AccessTokenResult> GetAccessTokenAsync(HttpContext context) => throw new InvalidOperationException("must not be called");
+
+        public Task<string?> ForceRefreshAsync(HttpContext context, string? staleAccessToken = null) => throw new InvalidOperationException("must not be called");
+
+        public Task<AccessTokenResult> ForceRefreshTokensAsync(HttpContext context, string? staleAccessToken = null)
         {
             Calls++;
+            LastContext = context;
+            LastStaleToken = staleAccessToken;
             if (Throws is not null) throw Throws;
-            return Task.FromResult(Response is { } r ? RefreshTokenResult.Success(r) : RefreshTokenResult.Transient());
+            return Task.FromResult(Result);
         }
-
-        public Task<RefreshTokenResult> RefreshAsync(string refreshToken, CancellationToken cancellationToken = default)
-        {
-            Calls++;
-            if (Throws is not null) throw Throws;
-            return Task.FromResult(Response is { } r ? RefreshTokenResult.Success(r) : RefreshTokenResult.Transient());
-        }
-    }
-
-    private sealed class ThrowingTokenRefresh : ITokenRefreshService
-    {
-        public Task<RefreshTokenResult> RefreshAsync(string refreshToken, TokenRefreshOptions options, CancellationToken cancellationToken = default)
-            => throw new InvalidOperationException("must not be called");
-
-        public Task<RefreshTokenResult> RefreshAsync(string refreshToken, CancellationToken cancellationToken = default)
-            => throw new InvalidOperationException("must not be called");
     }
 
     private sealed class NoopApiTokenService : IApiTokenService
@@ -438,10 +502,5 @@ public sealed class SessionAuthProviderTests
             InvalidateCalls++;
             return Task.CompletedTask;
         }
-    }
-
-    private sealed class FakeTimeProvider(DateTimeOffset now) : TimeProvider
-    {
-        public override DateTimeOffset GetUtcNow() => now;
     }
 }

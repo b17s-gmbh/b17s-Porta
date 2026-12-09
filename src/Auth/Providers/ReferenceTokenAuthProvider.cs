@@ -38,13 +38,11 @@ internal sealed class ReferenceTokenAuthProvider(ReferenceTokenAuthenticator aut
         }
 
         authContext.ExpiresAt = result.ExpiresAt;
-        foreach (var claim in result.Claims)
-        {
-            // Introspection results are already flattened to a single value per claim type
-            // (multi-valued aud is JSON-encoded into one string upstream), so wrap as a
-            // one-element array to match the multi-valued AuthenticationContext.Claims shape.
-            authContext.Claims[claim.Key] = [claim.Value];
-        }
+        // Introspection results hold one string per claim: an array (roles, a multi-valued aud)
+        // as its JSON text, scopes space-delimited. Expanded the same way as for the principal
+        // of the reference-token scheme, so that GetClaims("role") here and User.IsInRole there
+        // agree about the same request.
+        PrincipalClaims.CopyTo(PortaReferenceTokenHandler.ExpandClaims(result.Claims), authContext.Claims);
 
         return authContext;
     }
@@ -64,6 +62,6 @@ internal sealed class ReferenceTokenAuthProvider(ReferenceTokenAuthenticator aut
     /// <see cref="ReferenceTokenAuthenticator.BuildIntrospectionCacheKey"/> for callers/tests that
     /// reference it by this name.
     /// </summary>
-    internal static string BuildIntrospectionCacheKey(string token)
-        => ReferenceTokenAuthenticator.BuildIntrospectionCacheKey(token);
+    internal static string BuildIntrospectionCacheKey(string token, string? authority)
+        => ReferenceTokenAuthenticator.BuildIntrospectionCacheKey(token, authority);
 }

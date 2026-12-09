@@ -36,4 +36,20 @@ public interface IAccessTokenRefreshService
     /// <param name="context">The current request context.</param>
     /// <param name="staleAccessToken">The token the backend rejected, used to detect a concurrent refresh.</param>
     Task<string?> ForceRefreshAsync(HttpContext context, string? staleAccessToken = null);
+
+    /// <summary>
+    /// Same as <see cref="ForceRefreshAsync"/>, but reports the whole rotated token set (access,
+    /// refresh and ID token plus expiry) and whether the session was terminated. Callers that
+    /// rebuild an authentication context need this: after a rotation, the refresh token on the
+    /// request's own ticket is the rotated-out one.
+    /// </summary>
+    /// <remarks>
+    /// The default implementation wraps <see cref="ForceRefreshAsync"/> and therefore carries the
+    /// access token only. Implementations that rotate refresh tokens should override it, and
+    /// return <see cref="AccessTokenResult.Fallback"/> where no refresh took place.
+    /// </remarks>
+    /// <param name="context">The current request context.</param>
+    /// <param name="staleAccessToken">The token to replace, used to detect a concurrent refresh.</param>
+    async Task<AccessTokenResult> ForceRefreshTokensAsync(HttpContext context, string? staleAccessToken = null) =>
+        AccessTokenResult.FromToken(await ForceRefreshAsync(context, staleAccessToken));
 }

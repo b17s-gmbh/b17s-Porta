@@ -82,7 +82,7 @@ public sealed class ClientCredentialsTokenServiceTests
         Assert.Equal(["https://idp.test/connect/token"], jwt.Audiences);
         Assert.Equal(key.X5t, jwt.GetHeaderValue<string>("x5t"));
         // Assertion times come from the injected TimeProvider.
-        Assert.Equal(time.GetUtcNow().ToUnixTimeSeconds(), new DateTimeOffset(jwt.IssuedAt).ToUnixTimeSeconds());
+        Assert.Equal(time.GetUtcNow().ToUnixTimeSeconds() + 60, new DateTimeOffset(jwt.ValidTo).ToUnixTimeSeconds());
     }
 
     [Fact]
@@ -333,9 +333,11 @@ public sealed class ClientCredentialsTokenServiceTests
         // The 401-retry path: the cached token was rejected by the backend, so forceRefresh must
         // discard it and mint - and the fresh token must then serve subsequent normal calls.
         var endpoint = new FakeTokenEndpoint(expiresIn: 3600);
-        var service = Service(endpoint, new FakeTimeProvider());
+        var time = new FakeTimeProvider();
+        var service = Service(endpoint, time);
 
         var first = await service.GetTokenAsync(Request(), cancellationToken: TestContext.Current.CancellationToken);
+        time.Advance(TimeSpan.FromMinutes(1));
         var second = await service.GetTokenAsync(Request(), forceRefresh: true, cancellationToken: TestContext.Current.CancellationToken);
         var third = await service.GetTokenAsync(Request(), cancellationToken: TestContext.Current.CancellationToken);
 
@@ -343,6 +345,26 @@ public sealed class ClientCredentialsTokenServiceTests
         Assert.Equal("token-2", second);
         Assert.Equal("token-2", third);
         Assert.Equal(2, endpoint.CallCount);
+    }
+
+    [Fact]
+    public async Task ForceRefresh_OfATokenMintedMomentsAgo_KeepsIt()
+    {
+        // A backend that answers 401 for a reason of its own rejects the fresh token as well.
+        // Minting on every such request would turn each of them into a call to the IdP.
+        var endpoint = new FakeTokenEndpoint(expiresIn: 3600);
+        var time = new FakeTimeProvider();
+        var service = Service(endpoint, time);
+
+        var first = await service.GetTokenAsync(Request(), cancellationToken: TestContext.Current.CancellationToken);
+        time.Advance(TimeSpan.FromSeconds(2));
+        var second = await service.GetTokenAsync(Request(), forceRefresh: true, cancellationToken: TestContext.Current.CancellationToken);
+        var third = await service.GetTokenAsync(Request(), forceRefresh: true, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal("token-1", first);
+        Assert.Equal("token-1", second);
+        Assert.Equal("token-1", third);
+        Assert.Equal(1, endpoint.CallCount);
     }
 
     [Fact]

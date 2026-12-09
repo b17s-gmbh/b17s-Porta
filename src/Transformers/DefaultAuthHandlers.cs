@@ -39,16 +39,24 @@ public sealed class BearerTokenAuthHandler(ILogger<BearerTokenAuthHandler> logge
     /// <inheritdoc/>
     public Task ApplyAuthAsync(HttpRequestMessage request, BackendAuthContext context)
     {
-        if (!string.IsNullOrEmpty(context.AccessToken))
+        if (string.IsNullOrEmpty(context.AccessToken))
         {
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", context.AccessToken);
-            logger.LogDebug("Forwarding Bearer token to backend");
-        }
-        else
-        {
-            logger.LogWarning("BearerToken policy requested but no access token available");
+            // Fail closed. Sending the request without a credential turns a call on behalf of a
+            // user into an anonymous one, and a backend that also serves anonymous callers answers
+            // it - with other data than the user is entitled to, and no error anywhere.
+            // Anonymous callers of an optional-auth endpoint never get here: their backend leg
+            // is downgraded to None before the handler is picked.
+            //
+            // Deliberately not a BackendAuthConfigurationException, which BasicAuth and ApiKey
+            // throw: BackendCaller reports that one as a configuration error (500) and every
+            // other exception as a failed authentication (401). A missing user token is the
+            // second kind - it belongs to this caller's sign-in, not to the deployment.
+            // Changing the exception type changes the status.
+            throw new InvalidOperationException("BearerToken policy requested but no access token is available.");
         }
 
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", context.AccessToken);
+        logger.LogDebug("Forwarding Bearer token to backend");
         return Task.CompletedTask;
     }
 }
@@ -58,7 +66,7 @@ public sealed class BearerTokenAuthHandler(ILogger<BearerTokenAuthHandler> logge
 /// credentials configured via <see cref="BackendServiceOptions"/>.
 /// Per-backend credentials are resolved from <see cref="BackendServiceOptions.Backends"/>
 /// using <see cref="BackendRequest.BackendName"/>. A request that names a backend with no
-/// matching entry fails closed (no credentials sent) unless
+/// matching entry fails the call unless
 /// <see cref="BackendServiceOptions.AllowGlobalBasicAuthFallback"/> is set; an unnamed request
 /// always uses the global <see cref="BackendServiceOptions.BasicAuth"/> default.
 /// </summary>
@@ -95,9 +103,13 @@ public sealed class BasicAuthHandler(
         }
         else
         {
-            logger.LogWarning(
-                "BasicAuth policy configured but credentials not set for backend '{Backend}'",
-                backendName ?? "<default>");
+            // Fail closed. The endpoint declares that the backend is called with a credential;
+            // sending the request without one lets a backend that also serves anonymous callers
+            // answer it, and the misconfiguration goes unnoticed.
+            throw new BackendAuthConfigurationException(
+                $"BasicAuth policy requested for backend '{backendName ?? "<default>"}', but no credentials are " +
+                "configured. Set BackendService:BasicAuth, or BackendService:Backends:<name> for a named backend " +
+                "(BackendService:AllowGlobalBasicAuthFallback shares the global default with named backends).");
         }
 
         return Task.CompletedTask;
@@ -121,7 +133,7 @@ public sealed class BasicAuthHandler(
             logger.LogWarning(
                 "BasicAuth requested for backend '{Backend}' which has no per-backend credentials; " +
                 "not falling back to the global default (set BackendServiceOptions.AllowGlobalBasicAuthFallback " +
-                "to true to allow this). No Authorization header will be sent.",
+                "to true to allow this). The backend call fails.",
                 backendName);
             return new BasicAuthOptions();
         }
@@ -139,7 +151,7 @@ public sealed class BasicAuthHandler(
 /// to a raw custom header (e.g. <c>X-Api-Key: &lt;token&gt;</c>) instead.
 /// Per-backend keys are resolved from <see cref="BackendServiceOptions.ApiKeys"/> using
 /// <see cref="BackendRequest.BackendName"/>. A request that names a backend with no matching
-/// entry fails closed (no credential sent) unless
+/// entry fails the call unless
 /// <see cref="BackendServiceOptions.AllowGlobalApiKeyFallback"/> is set; an unnamed request
 /// always uses the global <see cref="BackendServiceOptions.ApiKey"/> default.
 /// Like BasicAuth, this is the BFF's own credential - it never carries the caller's identity,
@@ -162,12 +174,12 @@ public sealed class ApiKeyAuthHandler(
 
         if (string.IsNullOrEmpty(key?.Token))
         {
-            // Fail closed, mirroring BearerToken/BasicAuth: an empty credential header is a valid
-            // header many backends treat as anonymous - silently downgrading instead of failing.
-            logger.LogWarning(
-                "ApiKey policy configured but no token set for backend '{Backend}'; no credential sent",
-                backendName ?? "<default>");
-            return Task.CompletedTask;
+            // Fail closed, as BearerToken and BasicAuth do: a request without the key is one
+            // many backends answer as anonymous.
+            throw new BackendAuthConfigurationException(
+                $"ApiKey policy requested for backend '{backendName ?? "<default>"}', but no key is configured. " +
+                "Set BackendService:ApiKey, or BackendService:ApiKeys:<name> for a named backend " +
+                "(BackendService:AllowGlobalApiKeyFallback shares the global default with named backends).");
         }
 
         if (!string.IsNullOrEmpty(key.HeaderName))
@@ -177,10 +189,8 @@ public sealed class ApiKeyAuthHandler(
             request.Headers.Remove(key.HeaderName);
             if (!request.Headers.TryAddWithoutValidation(key.HeaderName, key.Token))
             {
-                logger.LogWarning(
-                    "ApiKey header '{Header}' for backend '{Backend}' is not a valid request header; no credential sent",
-                    key.HeaderName, backendName ?? "<default>");
-                return Task.CompletedTask;
+                throw new BackendAuthConfigurationException(
+                    $"ApiKey header '{key.HeaderName}' for backend '{backendName ?? "<default>"}' is not a valid request header.");
             }
             logger.LogDebug(
                 "Adding API key header '{Header}' to backend request for backend '{Backend}'",
@@ -216,7 +226,7 @@ public sealed class ApiKeyAuthHandler(
             logger.LogWarning(
                 "ApiKey requested for backend '{Backend}' which has no per-backend key; not falling " +
                 "back to the global default (set BackendServiceOptions.AllowGlobalApiKeyFallback to " +
-                "true to allow this). No credential will be sent.",
+                "true to allow this). The backend call fails.",
                 backendName);
             return null;
         }
@@ -303,7 +313,7 @@ public sealed class ClientCredentialsAuthHandler(
 
         // A request that names a backend with no per-backend entry must not silently mint a token
         // with the global client, whose scopes may grant more than this backend should receive.
-        // Unlike BasicAuth/ApiKey (which warn and send nothing), a missing client-credentials
+        // As with BasicAuth/ApiKey, a missing client-credentials
         // config is loud: the backend requires a token, so the call can never succeed anyway.
         if (!string.IsNullOrEmpty(backendName) && !_options.AllowGlobalClientCredentialsFallback)
         {
@@ -357,8 +367,8 @@ public sealed class ClientCredentialsAuthHandler(
 /// <item><description><c>BackendServiceOptions.DefaultTokenExchangeAudience</c> (global default)</description></item>
 /// </list>
 /// The handler requires <see cref="IApiTokenService"/> to be registered - this happens automatically
-/// when <c>AddPortaAuthentication()</c> or <c>AddPortaOidcAuth()</c> is called. Without it, the handler
-/// throws and the backend caller converts the failure into a 401 backend-auth error.
+/// when <c>AddPortaAuthentication()</c> is called. Without it, the handler
+/// throws and the backend caller answers with a 500 configuration error.
 /// <para>
 /// The underlying <see cref="ITokenExchangeService"/> needs the IdP token endpoint plus client
 /// credentials. The handler resolves the token endpoint from the OIDC discovery document at
@@ -395,7 +405,7 @@ public sealed class TokenExchangeAuthHandler(
         var apiTokenService = httpContext.RequestServices?.GetService<IApiTokenService>()
             ?? throw new BackendAuthConfigurationException(
                 "Token exchange requested but IApiTokenService is not registered. " +
-                "Call AddPortaAuthentication() or AddPortaOidcAuth() to enable token exchange.");
+                "Call AddPortaAuthentication() to enable token exchange.");
 
         var backendRequest = context.BackendRequest;
         var audience = ResolveAudience(backendRequest);
@@ -410,7 +420,9 @@ public sealed class TokenExchangeAuthHandler(
         var apiConfig = new ApiConfiguration
         {
             ApiAudience = audience,
-            ApiPath = backendRequest.Url,
+            // A label for logs and traces only (the token cache is keyed by audience). Without
+            // the query string, which can carry search terms or identifiers.
+            ApiPath = WithoutQuery(backendRequest.Url),
             ClientId = _sessionConfig?.ClientId,
             ClientSecret = _sessionConfig?.ClientSecret,
             TokenEndpoint = await ResolveTokenEndpointAsync(context.CancellationToken)
@@ -431,6 +443,12 @@ public sealed class TokenExchangeAuthHandler(
 
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         logger.LogDebug("Applied token exchange auth for audience: {Audience}", audience);
+    }
+
+    private static string WithoutQuery(string url)
+    {
+        var cut = url.IndexOfAny(['?', '#']);
+        return cut < 0 ? url : url[..cut];
     }
 
     private string? ResolveAudience(BackendRequest request)

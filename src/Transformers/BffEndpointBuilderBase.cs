@@ -164,7 +164,7 @@ public abstract class BffEndpointBuilderBase<TBuilder>
     /// </param>
     public TBuilder WithBackendAuth(string policy, bool optional = false)
     {
-        _backendAuthPolicy = policy;
+        _backendAuthPolicy = BackendAuthPolicies.Normalize(policy);
         _backendAuthOptional = optional;
         return Self;
     }

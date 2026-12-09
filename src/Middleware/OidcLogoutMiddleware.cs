@@ -89,20 +89,37 @@ internal sealed class OidcLogoutMiddleware(
             return;
         }
 
-        redirectUri ??= _options.DefaultRedirectUri;
+        // An empty value ("?redirect_uri=") is "not supplied", not a destination.
+        if (string.IsNullOrEmpty(redirectUri))
+        {
+            redirectUri = _options.DefaultRedirectUri;
+        }
+
+        // From here on the logout is carried through even when the browser is gone: the user who
+        // clicks "log out" and closes the tab - or a page that fires the request and navigates
+        // away - aborts the request, and a teardown tied to that would stop half-way and leave
+        // the session usable. Nothing below observes context.RequestAborted until the session
+        // is gone.
+
+        // Tear down the server-side Porta session first: the ticket (which is what keeps the
+        // cookie usable), the session metadata and the admin indexes, and record the invalidation
+        // (porta.session.invalidated). It is local and fast; the IdP call below is neither.
+        await TerminateServerSessionAsync(context, auth);
 
         bool tokensRevoked = false;
         if (_options.PerformGlobalLogout)
         {
-            tokensRevoked = await TryRevokeTokensAsync(auth, tokenRevocationService, context.RequestAborted);
+            // Bounded by the token client's own timeouts.
+            tokensRevoked = await TryRevokeTokensAsync(auth, tokenRevocationService, CancellationToken.None);
         }
 
-        // Tear down the server-side Porta session metadata for this login and record the
-        // invalidation (decrementing bff.sessions.active). The cookie/OIDC sign-out below clears the
-        // auth ticket + client cookie, but not the Porta metadata/admin indexes - terminating here
-        // keeps the active-sessions gauge balanced against RegisterSessionAsync and removes the
-        // now-defunct session from admin "who's logged in" queries.
-        await TerminateServerSessionAsync(context, auth);
+        // The exchanged-API-token cache lives in the ASP.NET session, whose cookie outlives the
+        // auth cookie. Drop it so nothing of this login remains for whoever signs in next.
+        if (context.Features.Get<Microsoft.AspNetCore.Http.Features.ISessionFeature>() is not null
+            && context.RequestServices.GetService<IApiTokenService>() is { } apiTokenService)
+        {
+            await apiTokenService.InvalidateApiTokensAsync(context, CancellationToken.None);
+        }
 
         if (_options.ReturnJson)
         {
@@ -193,11 +210,6 @@ internal sealed class OidcLogoutMiddleware(
         }
     }
 
-    // Mirror of the session-id key written onto the cookie ticket at sign-in
-    // (AuthenticationServiceExtensions.OnTokenValidated). Used to terminate the matching Porta
-    // session metadata on logout. Kept private/local, consistent with the other call sites.
-    private const string SessionIdPropertyKey = ".bff.session_id";
-
     private static async Task TerminateServerSessionAsync(HttpContext context, AuthenticateResult auth)
     {
         var sessionManagement = context.RequestServices.GetService<ISessionManagementService>();
@@ -208,12 +220,13 @@ internal sealed class OidcLogoutMiddleware(
             return;
         }
 
-        if (auth.Properties?.Items.TryGetValue(SessionIdPropertyKey, out var sessionId) == true
-            && !string.IsNullOrEmpty(sessionId))
+        // The session id written onto the cookie ticket at sign-in (OnTokenValidated) addresses
+        // the matching Porta session metadata.
+        if (DistributedCacheTicketStore.GetSessionId(auth.Properties) is { } sessionId)
         {
             // revokeTokens: false - this middleware already performed RFC 7009 revocation above when
             // PerformGlobalLogout is set, so we must not trigger a second revoke round-trip here.
-            await sessionManagement.TerminateSessionAsync(sessionId, revokeTokens: false, context.RequestAborted, reason: "logout");
+            await sessionManagement.TerminateSessionAsync(sessionId, revokeTokens: false, CancellationToken.None, reason: "logout");
         }
     }
 
@@ -246,11 +259,15 @@ internal sealed class OidcLogoutMiddleware(
         if (uri.StartsWith('/'))
             return RedirectUriValidation.IsSafeRelativeUri(uri);
 
-        if (!Uri.TryCreate(uri, UriKind.Absolute, out var parsedUri))
+        // The raw value is what the browser is redirected to, so it is checked, not the parsed Uri.
+        if (RedirectUriValidation.ContainsUnsafeCharacter(uri)
+            || !Uri.TryCreate(uri, UriKind.Absolute, out var parsedUri))
             return false;
 
         var isLoopback = RedirectUriValidation.IsLocalhost(parsedUri.Host);
-        if (parsedUri.Scheme != "https" && !isLoopback)
+        // https everywhere; plain http only towards a loopback host. Nothing else is a web
+        // destination - `javascript://localhost/...` has a loopback "host" too.
+        if (parsedUri.Scheme != Uri.UriSchemeHttps && !(isLoopback && parsedUri.Scheme == Uri.UriSchemeHttp))
         {
             logger.RedirectUriNotHttps(RedirectUriValidation.StripQueryForLogging(uri));
             return false;

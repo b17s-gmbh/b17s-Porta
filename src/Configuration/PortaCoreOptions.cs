@@ -68,7 +68,9 @@ public sealed class PortaCoreOptions
     /// that type are replaced with the new values (multi-value types like roles are replaced as a
     /// set, so revoked values disappear). Claim types the new <c>id_token</c> does not carry are
     /// left untouched - IdPs commonly issue leaner id_tokens on refresh than at login, and
-    /// treating absence as revocation would silently strip login-only claims. OIDC protocol and
+    /// treating absence as revocation would silently strip login-only claims. A type the new
+    /// <c>id_token</c> carries explicitly empty (an empty array or <c>null</c>) does remove the
+    /// session's claims of that type. OIDC protocol and
     /// login-time claims (<c>iss</c>, <c>aud</c>, <c>nonce</c>, <c>auth_time</c>, <c>amr</c>, ...)
     /// are never copied.
     /// </para>
@@ -98,9 +100,9 @@ public sealed class PortaCoreOptions
     /// - Backend calls (traces + duration/status metrics)
     /// - Multi-backend aggregation (per-backend child spans)
     ///
-    /// Spans use fixed category activity names (e.g. "bff.transformation", "bff.backend"); the
-    /// specific transformer/backend is carried on a tag ("bff.transformation.strategy",
-    /// "bff.backend.service") rather than baked into the activity name.
+    /// Spans use fixed category activity names (e.g. "porta.transformation", "porta.backend"); the
+    /// specific transformer/backend is carried on a tag ("porta.transformation.strategy",
+    /// "porta.backend.service") rather than baked into the activity name.
     ///
     /// Disabling this suppresses only Porta's own spans and metrics; it does not touch the ambient
     /// trace context. An upstream reverse proxy's (or host instrumentation's) trace stays current and
@@ -110,7 +112,7 @@ public sealed class PortaCoreOptions
     public bool EnableTelemetry { get; set; } = true;
 
     /// <summary>
-    /// Whether to tag each cached aggregation leg's <c>bff.backend</c> span with its (hashed) cache key
+    /// Whether to tag each cached aggregation leg's <c>porta.backend</c> span with its (hashed) cache key
     /// (<c>cache.key.hash</c>). Off by default: the key varies per route/body/user, so emitting it on
     /// every span adds high-cardinality noise. Enable temporarily to debug cache hit/miss behaviour in
     /// production. Has no effect unless <see cref="EnableTelemetry"/> is also enabled.
@@ -119,11 +121,22 @@ public sealed class PortaCoreOptions
     public bool VerboseCacheTelemetry { get; set; }
 
     /// <summary>
+    /// Whether failed spans carry the exception message (span status description,
+    /// <c>error.message</c>, and the exception event with its stack trace) in addition to the
+    /// exception type. Off by default: messages can contain fragments of a request body, internal
+    /// host names or other detail that the logs deliberately withhold, and traces are often
+    /// exported to a system with wider access. Enable it when the trace backend is trusted with
+    /// that content. Has no effect unless <see cref="EnableTelemetry"/> is also enabled.
+    /// Default: false.
+    /// </summary>
+    public bool IncludeExceptionMessagesInTraces { get; set; }
+
+    /// <summary>
     /// Maximum number of bytes the BFF will buffer from a backend response body before
     /// failing the call with <see cref="b17s.Porta.Transformers.BackendErrorType.InvalidResponse"/>.
     /// Applies to the deserialized-response paths (JSON/XML/form) in
-    /// <see cref="b17s.Porta.Transformers.BackendCaller"/> and to raw-forward responses
-    /// in <see cref="b17s.Porta.Transformers.RawForwardEndpointBuilder{T}"/>.
+    /// <see cref="b17s.Porta.Transformers.BackendCaller"/>. Raw-forward responses are streamed
+    /// and have their own limit, <see cref="MaxRawForwardResponseBytes"/>.
     ///
     /// SECURITY: Without this cap a misbehaving (or malicious) backend can return a
     /// multi-gigabyte body that the BFF will buffer into a string before deserializing,

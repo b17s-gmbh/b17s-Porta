@@ -78,13 +78,10 @@ internal sealed class TrustedHostValidator : ITrustedHostValidator
                 $"services.Configure<PortaCoreOptions>(o => o.TrustedHosts.Add(\"{TryGetAuthority(url) ?? url}\"))");
         }
 
-        if (HasPlaceholderInAuthority(url))
+        if (RouteUrlInterpolator.HasPlaceholderInAuthority(url))
         {
             throw new InvalidOperationException(
-                $"Backend endpoint '{endpointName}' URL '{url}' contains a '{{...}}' placeholder in the scheme, host, or port. " +
-                $"WithUserToken() forwards the user's OAuth token, so the destination authority must be a literal value " +
-                $"that can be checked against PortaCore:TrustedHosts at startup. " +
-                $"Move the placeholder into the path, or hard-code the host.");
+                $"Backend endpoint '{endpointName}': {RouteUrlInterpolator.AuthorityPlaceholderMessage(url)}");
         }
 
         if (!IsTrusted(url))
@@ -116,8 +113,20 @@ internal sealed class TrustedHostValidator : ITrustedHostValidator
         try
         {
             var uri = new Uri(url);
-            // Canonical scheme + host + port (userinfo excluded, default ports normalized).
-            return uri.GetLeftPart(UriPartial.Authority);
+            // A backend URL has no business carrying credentials in its authority, and one that
+            // does is how host confusion is attempted. Never trusted, whatever the host.
+            if (!string.IsNullOrEmpty(uri.UserInfo))
+            {
+                return null;
+            }
+
+            // Canonical scheme + host + port, default ports left out. Built from the parsed
+            // parts, not cut out of the string: with GetLeftPart(Authority) a pattern that ends
+            // in a wildcard matched `http://svc-a@attacker/` by its userinfo while the request
+            // went to `attacker`.
+            return uri.IsDefaultPort
+                ? $"{uri.Scheme}://{uri.Host}"
+                : $"{uri.Scheme}://{uri.Host}:{uri.Port}";
         }
         catch (UriFormatException)
         {
@@ -131,41 +140,63 @@ internal sealed class TrustedHostValidator : ITrustedHostValidator
         }
     }
 
-    // Reject `{...}` placeholders inside the scheme, host, or port. RouteUrlInterpolator
-    // forbids interpolation that changes the authority at request time, but only if the
-    // template's authority parsed cleanly to begin with. A template like
-    // `http://{host}/api` would otherwise sail through startup validation against the
-    // literal substring `{host}`.
-    // The authority ends at the first '/', '?' or '#': a path-less URL can still carry a
-    // query or fragment (`https://api.example.com?x={y}`), whose placeholders are fine.
-    private static readonly char[] AuthorityEndDelimiters = ['/', '?', '#'];
-
-    private static bool HasPlaceholderInAuthority(string url)
+    /// <summary>
+    /// Brings a configured entry into the form request URLs are compared in (see
+    /// <see cref="TryGetAuthority"/>): scheme present, no trailing slash, no default port.
+    /// </summary>
+    /// <remarks>
+    /// Only spellings that could not match anything are rewritten - a compared authority never
+    /// ends in '/' and never carries the scheme's default port - so no entry matches more than
+    /// the host it names. An entry with a real path, a query or a fragment is left alone (and
+    /// keeps matching nothing); the options validator refuses it at startup.
+    /// </remarks>
+    internal static string NormalizePattern(string pattern)
     {
-        var schemeEnd = url.IndexOf("://", StringComparison.Ordinal);
-        var authorityStart = schemeEnd < 0 ? 0 : schemeEnd + 3;
-        var authorityEnd = url.IndexOfAny(AuthorityEndDelimiters, authorityStart);
-        if (authorityEnd < 0) authorityEnd = url.Length;
+        pattern = pattern.Trim();
 
-        var prefix = url[..authorityEnd];
-        return prefix.Contains('{') || prefix.Contains('}');
-    }
-
-    private static Regex ConvertToRegex(string pattern)
-    {
-        // Normalize: ensure scheme is present
         if (!pattern.Contains("://"))
         {
             pattern = "https://" + pattern;
         }
 
+        // "https://api.example.com/" is what a browser's address bar hands out.
+        var authorityStart = pattern.IndexOf("://", StringComparison.Ordinal) + 3;
+        var trimmed = pattern.TrimEnd('/');
+        if (trimmed.Length >= authorityStart && trimmed.IndexOf('/', authorityStart) < 0)
+        {
+            pattern = trimmed;
+        }
+
+        // "https://api.example.com:443" names the same origin as "https://api.example.com".
+        // Literal ports only: ":*" means "any explicit port" and stays as written.
+        var defaultPort =
+            pattern.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ? ":443"
+            : pattern.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ? ":80"
+            : null;
+        if (defaultPort is not null
+            && pattern.EndsWith(defaultPort, StringComparison.Ordinal)
+            // The colon must start a port, not sit inside an IPv6 literal ("https://[fe80::443]").
+            && pattern.LastIndexOf(':') > pattern.LastIndexOf(']')
+            && pattern.Length - defaultPort.Length > authorityStart)
+        {
+            pattern = pattern[..^defaultPort.Length];
+        }
+
+        return pattern;
+    }
+
+    private static Regex ConvertToRegex(string pattern)
+    {
+        pattern = NormalizePattern(pattern);
+
         // Escape regex special characters except *
         var escaped = Regex.Escape(pattern);
 
-        // Convert wildcards: *.example.com -> [^./]+\.example\.com
-        // Use [^./]+ (not [^/]+) so * matches a single subdomain label only.
-        // Otherwise *.example.com would match attacker.evil.example.com.
-        escaped = escaped.Replace("\\*", "[^./]+");
+        // Convert wildcards: *.example.com -> [^./@:]+\.example\.com
+        // A wildcard matches a single host label (or a port) only: no '.', or *.example.com
+        // would match attacker.evil.example.com, and none of the characters that separate the
+        // parts of an authority.
+        escaped = escaped.Replace("\\*", "[^./@:]+");
 
         // Anchor the pattern
         return new Regex($"^{escaped}$", RegexOptions.IgnoreCase | RegexOptions.Compiled);

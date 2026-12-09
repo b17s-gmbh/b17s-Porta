@@ -186,6 +186,44 @@ public sealed class SessionTokenStorageTests
         Assert.Null(await sut.GetObjectAsync<Payload>(ctx, "obj"));
     }
 
+    [Fact]
+    public async Task RemoveAndClear_StillHappen_WhenTheClientHasGoneAway()
+    {
+        // Logout, then the tab is closed: the tokens must go all the same.
+        var ctx = NewHttpContext();
+        var sut = new SessionTokenStorage(NullLogger<SessionTokenStorage>.Instance);
+        await sut.SetTokenAsync(ctx, "k1", "v1");
+        await sut.SetTokenAsync(ctx, "k2", "v2");
+        using var aborted = new CancellationTokenSource();
+        await aborted.CancelAsync();
+        ctx.RequestAborted = aborted.Token;
+
+        await sut.RemoveTokenAsync(ctx, "k1");
+        Assert.Null(((FakeSession)ctx.Session).RawString("k1"));
+
+        Assert.True(await sut.ClearAllAsync(ctx));
+        Assert.Null(((FakeSession)ctx.Session).RawString("k2"));
+    }
+
+    [Fact]
+    public async Task GetAndSet_LetTheCancellationThrough_WhenTheClientHasGoneAway()
+    {
+        // Read as "nothing stored", an aborted request would make the caller fetch a new token
+        // for a response nobody waits for - and log a storage error each time.
+        var ctx = NewHttpContext();
+        var sut = new SessionTokenStorage(NullLogger<SessionTokenStorage>.Instance);
+        await sut.SetTokenAsync(ctx, "k1", "v1");
+        using var aborted = new CancellationTokenSource();
+        await aborted.CancelAsync();
+        ctx.RequestAborted = aborted.Token;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sut.GetTokenAsync(ctx, "k1"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sut.GetObjectAsync<Payload>(ctx, "k1"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sut.SetTokenAsync(ctx, "k2", "v2"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sut.SetObjectAsync(ctx, "k3", new Payload()));
+        Assert.Equal("v1", ((FakeSession)ctx.Session).RawString("k1"));
+    }
+
     private static HttpContext NewHttpContext()
     {
         return new DefaultHttpContext { Session = new FakeSession() };
@@ -211,7 +249,12 @@ public sealed class SessionTokenStorageTests
 
         public void Clear() => _store.Clear();
         public Task CommitAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task LoadAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task LoadAsync(CancellationToken cancellationToken = default)
+        {
+            // Like the distributed session: a load that is cancelled throws.
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
 
         public void Remove(string key) => _store.Remove(key);
 

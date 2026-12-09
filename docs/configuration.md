@@ -18,8 +18,9 @@ builder.Services.AddPortaCore(options => {
 
     // App-wide ceiling for per-endpoint .WithRetries(n). Each endpoint retries
     // min(n, MaxRetryAttempts) times; endpoints that never call .WithRetries(...)
-    // do not retry. Set to 0 to disable retries app-wide, including for endpoints
-    // that opt in via .WithRetries(...) (default: 3).
+    // do not retry. POST and PATCH backends are only retried with
+    // .WithRetries(n, retryNonIdempotent: true). Set to 0 to disable retries
+    // app-wide, including for endpoints that opt in (default: 3).
     options.MaxRetryAttempts = 3;
 
     // Refresh the user token and retry once on a backend 401 (default: true)
@@ -37,7 +38,8 @@ builder.Services.AddPortaCore(options => {
 
     // Max bytes BFF will buffer from a backend response before failing the call
     // with InvalidResponse (default: 10 MiB). Applies to JSON/XML/form
-    // deserialization. <= 0 disables the cap. See docs/raw-forwarding.md for the
+    // deserialization. <= 0 disables the cap (bodies are then limited only by
+    // the largest byte buffer, about 2 GiB). See docs/raw-forwarding.md for the
     // separate raw-forward cap.
     options.MaxBackendResponseBytes = 10 * 1024 * 1024;
 
@@ -128,7 +130,6 @@ builder.Services.AddPortaAuthentication(builder.Configuration);
     "UsePkce": true,
     "QueryUserInfoEndpoint": true,
     "SessionTimeoutInMin": 60,
-    "TokenExchangeStrategy": "default",
     "Cookie": {
       "SameSite": "Lax",
       "HttpOnly": true,
@@ -138,6 +139,10 @@ builder.Services.AddPortaAuthentication(builder.Configuration);
     },
     "Challenge": {
       "Mode": "Auto"
+    },
+    "SignInFailure": {
+      "RestartOnCorrelationFailure": true,
+      "ErrorPath": "/login-failed"
     },
     "DataProtection": {
       "ApplicationName": "my-porta",
@@ -168,10 +173,6 @@ Custom section name:
 builder.Services.AddPortaAuthentication(builder.Configuration, configSectionName: "MyAuth");
 ```
 
-**Section name duality - `SessionAuthentication` vs `OidcAuth`.** `AddPortaAuthentication(IConfiguration)` defaults to the `"SessionAuthentication"` section and binds it onto `SessionAuthenticationConfiguration`. The `AddPortaOidcAuth(IConfiguration)` counterpart defaults to `"OidcAuth"` (the `OidcAuthOptions.SectionName` constant) and binds the same shape onto `OidcAuthOptions : SessionAuthenticationConfiguration`. Pick one section name in your `appsettings.json` and call the matching overload; the two are interchangeable, but the BFF will not read both. New code should prefer `AddPortaAuthentication` with the `SessionAuthentication` section.
-
-**Alternate entry point.** `AddPortaOidcAuth` (taking either `Action<OidcAuthOptions>` or `IConfiguration`) binds the `OidcAuth` section and delegates to `AddPortaAuthentication`. Both are fully supported; prefer `AddPortaAuthentication` with the `SessionAuthentication` section for new code, for consistency with the rest of the docs.
-
 ### Token refresh resilience - `SessionAuthentication.Resilience`
 
 `Resilience` controls how the BFF retries and circuit-breaks the IdP token endpoint when refreshing access tokens via `ITokenRefreshService` / `IAccessTokenRefreshService`. The defaults are reasonable for most IdPs; tune only if your IdP is rate-limited, slow, or you've measured circuit-breaker false trips.
@@ -187,11 +188,11 @@ builder.Services.AddPortaAuthentication(builder.Configuration, configSectionName
 | `CircuitBreakerSamplingDurationSeconds` | `30.0` | Window over which `CircuitBreakerFailureRatio` is measured. |
 | `CircuitBreakerMinimumThroughput` | `10` | Minimum requests in the window before the breaker may trip. |
 | `CircuitBreakerBreakDurationSeconds` | `30.0` | How long the breaker stays open before transitioning to half-open. |
-| `RequestTimeoutSeconds` | `10.0` | Per-request timeout on calls to the IdP token endpoint. |
+| `RequestTimeoutSeconds` | `10.0` | Per-request timeout on calls to the IdP token endpoint; the total timeout including retries is twice this value. |
 
 ### Session key namespace - `SessionAuthentication.SessionKeys`
 
-`SessionKeys.Prefix` (default `"porta"`) is the prefix applied to every session-storage key the BFF writes - access/refresh/id tokens, expiry, API tokens, the auth context, and a `user.*` namespace. When two BFF instances share one Redis/Valkey and use the same prefix, their session writes collide. Set per-instance prefixes (e.g., `"customer-portal.porta"`, `"admin-porta"`) to namespace them.
+`SessionKeys.Prefix` (default `"porta"`) is the prefix applied to every session-storage key the BFF writes - access/refresh/id tokens, expiry, API tokens, the auth context, and a `user.*` namespace. It is also the namespace of everything else Porta keeps in the distributed cache for a session: the auth ticket (`{Prefix}:auth_ticket:{id}`), the session record (`{Prefix}:session_meta:{id}`), the per-user indexes (`{Prefix}:sub_sessions:…`, `{Prefix}:email_sessions:…`) and the locks Porta takes in the cache (`{Prefix}:token_refresh_lock:…`, `{Prefix}:sub_sessions_lock:…`, `{Prefix}:email_sessions_lock:…`). When two BFFs share one Redis/Valkey and use the same prefix, they collide - and not only on session writes: the session id is usually the IdP's `sid`, which is the same for every client of one SSO session, so each BFF would overwrite and delete the other's tickets. Set a different prefix per BFF (e.g., `"customer-portal"`, `"admin"`). All replicas of one BFF must use the same value. Changing it on a running deployment signs every user out, because existing entries are no longer found.
 
 The per-key suffixes (`AccessTokenKey`, `IdTokenKey`, `RefreshTokenKey`, `ExpiresAtKey`, `ApiAccessTokenKey`, `UserPrefix`, `AuthContextKey`) also have defaults and are rarely worth overriding - change them only if you're migrating from a custom layout.
 
@@ -247,10 +248,10 @@ The `"BackendService"` section is bound automatically by the `AddPortaCore(IConf
 | `BaseUrl` | Optional base URL for backend calls (consumer-facing convenience; not validated at startup). |
 | `BasicAuth` | Default Basic credentials used by `BackendAuthPolicies.BasicAuth` when no per-backend entry matches. |
 | `Backends` | Per-backend Basic credentials keyed by `BackendRequest.BackendName`. Case-insensitive. |
-| `AllowGlobalBasicAuthFallback` | Default `false` (fail closed). When a request names a backend that has no matching `Backends` entry, the BasicAuth handler sends **no** `Authorization` header rather than reusing the global `BasicAuth` default (which could forward credentials meant for a different host). Set `true` for the legacy behaviour where such backends share the global default. Requests with no backend name always use `BasicAuth` regardless of this setting. |
+| `AllowGlobalBasicAuthFallback` | Default `false` (fail closed). When a request names a backend that has no matching `Backends` entry, the call fails as a configuration error rather than reusing the global `BasicAuth` default (which could forward credentials meant for a different host). Set `true` for the legacy behaviour where such backends share the global default. Requests with no backend name always use `BasicAuth` regardless of this setting. |
 | `ApiKey` | Default fixed key used by `BackendAuthPolicies.ApiKey` when no per-backend entry matches. `Token` (the secret), `Scheme` (Authorization scheme, default `Bearer`), `HeaderName` (optional custom header, e.g. `X-Api-Key`; when set the token is sent raw and `Scheme` is ignored). |
 | `ApiKeys` | Per-backend API keys keyed by `BackendRequest.BackendName`. Case-insensitive. |
-| `AllowGlobalApiKeyFallback` | Default `false` (fail closed), mirroring `AllowGlobalBasicAuthFallback`: a named backend without an `ApiKeys` entry gets **no** credential rather than the global `ApiKey` default. |
+| `AllowGlobalApiKeyFallback` | Default `false` (fail closed), mirroring `AllowGlobalBasicAuthFallback`: a named backend without an `ApiKeys` entry fails the call as a configuration error rather than receiving the global `ApiKey` default. |
 | `ClientCredentials` | Default OAuth client-credentials client used by `BackendAuthPolicies.ClientCredentials`. `TokenEndpoint`, `ClientId` and one credential - `ClientSecret` or `PrivateKeyJwt` (signed client assertion, e.g. an Entra ID certificate; see [private key JWT](authentication.md#private-key-jwt-private_key_jwt)) - are required when the policy is selected (a missing or unusable value fails the call as a 5xx-class configuration error); `Scope` and `Audience` are optional and omitted from the token request when unset. Deliberately **not** inherited from `SessionAuthentication` — the M2M identity is configured separately from the login client. Minted tokens are cached process-wide until 60s before `expires_in`; failures are never cached. |
 | `ClientCredentialsBackends` | Per-backend client-credentials clients keyed by `BackendRequest.BackendName`. Case-insensitive. |
 | `AllowGlobalClientCredentialsFallback` | Default `false` (fail closed): a named backend without a `ClientCredentialsBackends` entry fails the call as a configuration error rather than minting a token with the global client (whose scopes may grant more than that backend should receive). |
@@ -267,7 +268,7 @@ When `BackendAuthPolicies.TokenExchange` is selected without an audience source 
 - `IAccessTokenRefreshService` - auto-refreshes near-expiry access tokens on each request, with per-user locking.
 - Token services: `ITokenRefreshService`, `ITokenRevocationService`, `ITokenExchangeService`, `IApiTokenService`.
 - `ISessionManagementService` for admin force-logout and back-channel logout flows.
-- `OnTokenValidated` event handler that registers the session metadata + encrypted refresh token after successful sign-in.
+- `OnTokenValidated` and `OnTicketReceived` event handlers: the first assigns the session id, the second registers the session metadata + encrypted refresh token once the principal is complete (after UserInfo).
 
 ### Customizing Porta's HttpClients - `PortaHttpClients`
 
@@ -312,9 +313,10 @@ Key settings that should be configured before a production deployment. The libra
 | Setting | Environment Variable | Enforced? | Description |
 |---------|---------------------|-----------|-------------|
 | `SessionAuthentication:Authority` / `ClientId` / `ClientSecret` | `SessionAuthentication__Authority`, etc. | **Yes** - `IValidateOptions<SessionAuthenticationConfiguration>` with `ValidateOnStart`. | Required to start the app when `AddPortaAuthentication` is called. `Authority` must be an absolute http(s) URL. |
-| `SessionAuthentication:RequireHttpsMetadata` | - | **Yes** outside Development - `CookieSecurityStartupCheck` throws (event `Porta/14703`) when set to `false`; warns (`Porta/14702`) in Development. Default `true`. | Leave `true` in production. Disabling allows the OIDC handler to fetch metadata over plain HTTP, opening a man-in-the-middle window. |
+| `SessionAuthentication:RequireHttpsMetadata` | - | **Yes** outside Development - `CookieSecurityStartupCheck` throws (event `Porta/14703`) when set to `false`; warns (`Porta/14702`) in Development. `AcknowledgeHttpIdpMetadata(...)` turns the throw into a warning (`Porta/14714`). Default `true`. | Leave `true` in production. Disabling allows the OIDC handler to fetch metadata over plain HTTP, opening a man-in-the-middle window. |
 | `SessionAuthentication:Cookie:SecurePolicy` | - | **Yes** outside Development - `CookieSecurityStartupCheck` throws (event `Porta/14701`) when not `Always`; warns (`Porta/14700`) in Development. Default `Always`. | Keep `Always` in production (see [Cookie Security](#cookie-security)). Other values can emit the auth cookie without the `Secure` attribute. |
 | `SessionAuthentication:Challenge:Mode` | - | Value validated at startup. | `Auto` (default) redirects safe document navigations and returns 401 for programmatic requests. `Interactive` restores legacy always-redirect behavior; `Unauthorized` always returns 401. |
+| `SessionAuthentication:SignInFailure:ErrorPath` | `SessionAuthentication__SignInFailure__ErrorPath` | Value validated at startup. | Path of your sign-in error page. Unset (default), a failed sign-in ends in a 400 problem response or an unhandled exception instead of a page a person can read. See [sign-in failures](oidc.md#sign-in-failures). |
 | `PortaCore:TrustedHosts` (when any endpoint uses `.WithUserToken()`) | `PortaCore__TrustedHosts__0`, etc. | **Yes** - startup throws if a `WithUserToken()` backend host is not in the list. | See [Trusted Hosts](authentication.md#trusted-hosts). |
 | `AllowedRedirectHosts` on `UseOidcLogin` / `UseOidcLogout` | - (configured in code, not via a config section) | Enforced at request time, not startup. | Set via `services.Configure<OidcLoginOptions>(...)` / `Configure<OidcLogoutOptions>(...)` or the per-call lambda on `UseOidcLogin` / `UseOidcLogout` (the lambda wins on conflicts). When empty, only same-origin redirects are accepted; loopback is only accepted when `AllowLocalhost = true` (default `false`). External hosts are rejected with HTTP 400. There is no top-level `Logout:AllowedRedirectHosts` config section. |
 | `ConnectionStrings:dataprotection-db` | `ConnectionStrings__dataprotection-db` | Indirect - `AddPortaDataProtectionWithEntityFrameworkStore` resolves the connection string and fails at startup when missing. | PostgreSQL connection for Data Protection keys. Required for HA - see [HA Deployment](ha-deployment.md). |
@@ -363,7 +365,7 @@ raise `SessionTimeoutInMin` to match.
 
 ### Cookie Security
 
-`SessionAuthentication:Cookie:SecurePolicy` accepts `Always` (default), `SameAsRequest`, or `None`. `SameSite` accepts `Strict` (default), `Lax`, or `None`. Unknown values throw at startup - a typo like `"Allways"` used to silently fall back to a weaker policy; it now fails fast so the misconfiguration surfaces in CI/boot rather than after deploy.
+`SessionAuthentication:Cookie:SecurePolicy` (`CookieSecurePolicy`) accepts `Always` (default), `SameAsRequest`, or `None`. `SameSite` (`SameSiteMode`) accepts `Lax` (default), `Strict`, or `None`. With `Lax` the session cookie accompanies top-level navigations from other sites - the return from the IdP, a link in a mail - so `GET` endpoints must not change state; cross-site `POST`, `fetch` and embedded requests do not carry it. Both are enums: in code assign the enum member, in configuration use its name. An unknown name such as `"Allways"` fails configuration binding at startup instead of falling back to a weaker policy.
 
 For local development against HTTP, set `SecurePolicy` to `SameAsRequest` explicitly. Don't leave the default `Always` and run on HTTP - the auth cookie will be dropped by the browser.
 
@@ -375,22 +377,31 @@ When `AddPortaAuthentication` is called, `SessionAuthenticationConfigurationVali
 - `SessionAuthentication.Authority` is missing or is not an absolute `http`/`https` URL
 - `SessionAuthentication.ClientId` is missing
 - `SessionAuthentication.ClientSecret` is missing
+- `SessionAuthentication.Scope` is set but does not contain `openid`
 - `SessionAuthentication.SessionTimeoutInMin` is not positive
 - `SessionAuthentication.Cookie.ExpireTimeSpanMinutes` is not positive
 - `SessionAuthentication.Cookie.SecurePolicy` or `Cookie.SameSite` is not one of the recognized values (see [Cookie Security](#cookie-security))
 - `SessionAuthentication.Challenge.Mode` is not a defined `ChallengeDispatchMode` value
 - `SessionAuthentication.Challenge.LoginPath` is set but is not a local absolute path beginning with a single `/`
+- `SessionAuthentication.SignInFailure.ErrorPath` is set but is not a local absolute path beginning with a single `/`
 - `SessionAuthentication.DataProtection.KeyLifetimeDays` is below 7 (ASP.NET Core Data Protection requires a new-key lifetime of at least one week)
+- `SessionAuthentication.CookieName` or `Resilience` is missing, `Resilience.RequestTimeoutSeconds` is not positive, or `CircuitBreakerSamplingDurationSeconds` is less than twice `RequestTimeoutSeconds`
+- `SessionAuthentication.Authority` uses `http` while `RequireHttpsMetadata` is `true`
+
+Outside the Development environment, startup is also refused when `SessionAuthentication.Cookie.SecurePolicy` is not `Always`, `Cookie.HttpOnly` is `false`, or `RequireHttpsMetadata` is `false`; and, for `AddPortaJwtAuthentication`, when `ValidateIssuer` or `ValidateLifetime` is `false`. `UsePkce = false` and `JwtBearerAuthOptions.ValidateAudience = false` log a warning. Two of these refusals have an opt-out that turns them into a warning: `services.AcknowledgeHttpIdpMetadata(reason: "…")` for `RequireHttpsMetadata = false` (session, JWT bearer and reference-token options) when the IdP is only reachable over `http` on a trusted network, and `services.AcknowledgeDisabledJwtIssuerValidation(reason: "…")` for `ValidateIssuer = false` when the application validates the issuer itself.
 
 When `AddPortaCore` is called, `PortaCoreOptionsValidator` (registered with `ValidateOnStart`) rejects startup if:
 - `PortaCore.DefaultTimeout` is not positive
 - `PortaCore.TokenRefreshSkew` is negative
 - `PortaCore.MaxBodyLogLength` is below `-1` (`-1` = unlimited, `0` = no body logs)
 - `PortaCore.IdpErrorBodyMaxBytes` is negative or above 1 MiB
+- a `PortaCore.TrustedHosts` entry is empty, consists of wildcards only (`*`, `*.*`), or has a wildcard at the end of a multi-label host name (`api.*`). The same goes for an entry with a path, query or fragment (`https://api.example.com/v1`): entries are matched by scheme, host and port only, so such an entry can never match. A bare trailing slash (`https://api.example.com/`) and the scheme's default port (`https://api.example.com:443`) are accepted and match the same origin as `https://api.example.com`
+
+Endpoint builders additionally refuse a backend URL with a `{placeholder}` in its scheme, host or port, and startup fails when an endpoint is marked `[RequireBasicAuth]` but `UseBasicAuth()` is not in the pipeline.
 
 `PortaCore.MaxRetryAttempts` below 1 is *not* an error - it is the documented way to disable retries app-wide. Likewise, non-positive `MaxBackendResponseBytes` / `MaxRawForwardResponseBytes` / `RawForwardReadIdleTimeout` values disable the respective cap.
 
-When `AddReferenceTokenAuthentication` is called, `ReferenceTokenAuthOptionsValidator` (registered with `ValidateOnStart`) rejects startup if:
+When `AddPortaReferenceTokenAuthentication` is called, `ReferenceTokenAuthOptionsValidator` (registered with `ValidateOnStart`) rejects startup if:
 - `Authority` is missing or is not an absolute `http`/`https` URL
 - `TokenHeaderName` is empty
 - exactly one of `ClientId` / `ClientSecret` is set (introspection credentials are only sent when both are configured)
@@ -406,7 +417,7 @@ Additional startup failures from other parts of the wiring:
 - `UseOidcLogout(options.PerformGlobalLogout = true)` is called against an OIDC handler configured with `SaveTokens = false` - `id_token_hint` cannot be attached to the end-session request.
 - `UseSessionAdmin` is called without a `RequirePolicy`, or the named policy is not registered.
 - `AddPortaDataProtectionWithEntityFrameworkStore` cannot resolve its connection string.
-- Outside Development, `CookieSecurityStartupCheck` throws when `SessionAuthentication.RequireHttpsMetadata` is `false` (event `Porta/14703`) or `Cookie.SecurePolicy` is not `Always` (event `Porta/14701`). Both warn instead of throwing in Development. It also warns (event `Porta/14704`, all environments) when the effective cookie `ExpireTimeSpan` has been post-configured beyond the session revocation-index TTL - see [Session timeouts](#session-timeouts---sessiontimeoutinmin-vs-cookieexpiretimespanminutes).
+- Outside Development, `CookieSecurityStartupCheck` throws when `SessionAuthentication.RequireHttpsMetadata` is `false` (event `Porta/14703`) or `Cookie.SecurePolicy` is not `Always` (event `Porta/14701`). Both warn instead of throwing in Development; the first also only warns after `AcknowledgeHttpIdpMetadata(...)`. It also warns (event `Porta/14704`, all environments) when the effective cookie `ExpireTimeSpan` has been post-configured beyond the session revocation-index TTL - see [Session timeouts](#session-timeouts---sessiontimeoutinmin-vs-cookieexpiretimespanminutes).
 - Outside Development, `HaConfigurationStartupCheck` throws when Data Protection key persistence is configured but keys are unencrypted at rest with no acknowledgement (event `Porta/14503`), a `protectKeys` action was supplied that registered no `IXmlEncryptor` (event `Porta/14507`), or an in-process refresh lock was registered explicitly while a distributed cache is present (event `Porta/14505`). All three warn instead of throwing in Development. Acknowledge the unencrypted-keys / in-process-lock cases with `AcknowledgeUnencryptedDataProtectionKeys(...)` / `AcknowledgeInProcessRefreshLock(...)`. See [HA Deployment](ha-deployment.md).
 
 ### Logging

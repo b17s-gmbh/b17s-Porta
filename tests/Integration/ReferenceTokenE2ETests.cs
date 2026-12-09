@@ -141,7 +141,7 @@ public sealed class ReferenceTokenE2ETests
         new PortaTestHost()
             .WithReferenceToken(idp)
             .WithBackend(backend)
-            .ConfigureServices(s => s.AddTransformer<AuthGatedPassThrough>())
+            .ConfigureServices(s => s.AddPortaTransformer<AuthGatedPassThrough>())
             .MapEndpoints(endpoints => endpoints
                 .MapTransformer<AuthGatedPassThrough, BackendPayload>()
                 .FromGet("/api/data")

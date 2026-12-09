@@ -32,9 +32,18 @@ namespace b17s.Porta.Transformers;
 /// {
 ///     protected override void ModifyRequest(HttpRequestMessage request, TransformerContext context)
 ///     {
-///         request.Headers.Add("X-Tenant-Id", context.GetClaim("tenant_id"));
+///         var tenantId = context.GetClaim("tenant_id");
+///         if (!string.IsNullOrEmpty(tenantId))
+///             request.Headers.Add("X-Tenant-Id", tenantId);
 ///     }
 /// }
+///
+/// // X-Tenant-Id is the BFF's to set: never accept it from the client
+/// app.MapRawForward&lt;SecureFileTransformer&gt;()
+///     .FromRoute("GET", "/api/secure-files/{id}")
+///     .ToBackend("GET", "https://files.internal/files/{id}")
+///     .StripClientHeaders(["X-Tenant-Id"])
+///     .Build();
 /// </code>
 /// </remarks>
 public interface IRawTransformer
@@ -45,6 +54,14 @@ public interface IRawTransformer
     /// </summary>
     /// <param name="request">The HTTP request message to be sent to the backend</param>
     /// <param name="context">The transformer context with auth info, route values, etc.</param>
+    /// <remarks>
+    /// <paramref name="request"/> already carries the client headers that will be forwarded. A
+    /// value added here to a header the client also sent replaces the client's values instead of
+    /// joining them; to combine on purpose, read the client value from
+    /// <see cref="TransformerContext.RequestHeaders"/> and set one combined value. A header this
+    /// hook only sets conditionally still arrives from the client when the condition is false -
+    /// name it in <c>StripClientHeaders(...)</c> on the endpoint if the backend trusts it.
+    /// </remarks>
     void ModifyRequest(HttpRequestMessage request, TransformerContext context) { }
 
     /// <summary>
@@ -61,7 +78,7 @@ public interface IRawTransformer
 /// Non-generic marker implemented by every transformer interface
 /// (<see cref="ITransformer{TRequest, TResponse}"/> and <see cref="ITransformer{TResponse}"/>).
 /// Exists so registration helpers like
-/// <c>AddTransformer&lt;T&gt;()</c> / <c>AddTransformerTypes(params Type[])</c> can verify at
+/// <c>AddPortaTransformer&lt;T&gt;()</c> / <c>AddPortaTransformerTypes(params Type[])</c> can verify at
 /// compile time / registration time that a type is actually a transformer.
 /// </summary>
 public interface ITransformer;

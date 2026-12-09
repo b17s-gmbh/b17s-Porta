@@ -64,6 +64,61 @@ public class AddPortaCoreConfigurationBindingTests
         Assert.Contains("X-Tenant-Id", options.DefaultRawForwardHeaderPassThrough.AllowedHeaders);
     }
 
+    // Regression: the section was bound in a configure delegate, which registers no change token,
+    // so IOptionsMonitor<PortaCoreOptions>.CurrentValue - read by the token services for
+    // LogIdpErrorBodies - kept the values from startup after an appsettings reload.
+    [Fact]
+    public void AddPortaCore_FromConfiguration_MonitorSeesAReload()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["PortaCore:TrustedHosts:0"] = "https://api.example.com",
+            ["PortaCore:LogIdpErrorBodies"] = "false",
+        }).Build();
+
+        var services = new ServiceCollection();
+        services.AddPortaCore(config);
+        using var sp = services.BuildServiceProvider();
+        var monitor = sp.GetRequiredService<IOptionsMonitor<PortaCoreOptions>>();
+        Assert.False(monitor.CurrentValue.LogIdpErrorBodies);
+
+        config["PortaCore:LogIdpErrorBodies"] = "true";
+        config.Reload();
+
+        Assert.True(monitor.CurrentValue.LogIdpErrorBodies);
+        // Bound once per build: the list is not appended to a second time.
+        Assert.Equal(["https://api.example.com"], monitor.CurrentValue.TrustedHosts);
+    }
+
+    // The binding keeps its place in the pipeline: what the application configures in code after
+    // AddPortaCore(configuration) wins over the section - also after a reload - and what it
+    // configures before is overridden by the section, as in 0.6.
+    [Fact]
+    public void AddPortaCore_FromConfiguration_CodeConfigurationKeepsItsPrecedence()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["PortaCore:MaxBodyLogLength"] = "256",
+            ["PortaCore:LogIdpErrorBodies"] = "false",
+        }).Build();
+
+        var services = new ServiceCollection();
+        services.Configure<PortaCoreOptions>(o => o.MaxBodyLogLength = 999);
+        services.AddPortaCore(config);
+        services.Configure<PortaCoreOptions>(o => o.LogIdpErrorBodies = true);
+        using var sp = services.BuildServiceProvider();
+        var monitor = sp.GetRequiredService<IOptionsMonitor<PortaCoreOptions>>();
+
+        Assert.Equal(256, monitor.CurrentValue.MaxBodyLogLength);
+        Assert.True(monitor.CurrentValue.LogIdpErrorBodies);
+
+        config["PortaCore:MaxBodyLogLength"] = "512";
+        config.Reload();
+
+        Assert.Equal(512, monitor.CurrentValue.MaxBodyLogLength);
+        Assert.True(monitor.CurrentValue.LogIdpErrorBodies);
+    }
+
     // Regression: the documented "BackendService" appsettings section (BasicAuth credentials and
     // token-exchange audiences for the built-in BasicAuth/TokenExchange handlers) was never bound
     // by AddPortaCore(IConfiguration). The handlers consume IOptions<BackendServiceOptions>, so

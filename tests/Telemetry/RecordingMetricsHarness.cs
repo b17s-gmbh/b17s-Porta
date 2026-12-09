@@ -78,7 +78,7 @@ internal sealed class RecordingMetricsHarness : IDisposable
         return snapshot;
     }
 
-    /// <summary>Net sum of long measurements for an UpDownCounter (e.g. <c>bff.sessions.active</c>).</summary>
+    /// <summary>Net sum of long measurements for an UpDownCounter (e.g. <c>porta.sessions.active</c>).</summary>
     public long Net(string instrumentName) => Drain(instrumentName).Sum(m => Convert.ToInt64(m.Value));
 
     public void Dispose() => _listener.Dispose();

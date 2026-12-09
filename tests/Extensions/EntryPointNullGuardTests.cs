@@ -27,23 +27,13 @@ public class EntryPointNullGuardTests
             () => new ServiceCollection().AddPortaCore((IConfiguration)null!));
 
     [Fact]
-    public void AddPortaOidcAuth_NullServices_Throws()
-        => Assert.Throws<ArgumentNullException>(
-            () => NullServices.AddPortaOidcAuth(_ => { }));
-
-    [Fact]
-    public void AddPortaOidcAuth_NullConfigureOptions_Throws()
-        => Assert.Throws<ArgumentNullException>(
-            () => new ServiceCollection().AddPortaOidcAuth((Action<OidcAuthOptions>)null!));
-
-    [Fact]
     public void AddPortaAuthentication_NullServices_Throws()
         => Assert.Throws<ArgumentNullException>(() => NullServices.AddPortaAuthentication());
 
     [Fact]
-    public void AddReferenceTokenAuthentication_NullConfigureOptions_Throws()
+    public void AddPortaReferenceTokenAuthentication_NullConfigureOptions_Throws()
         => Assert.Throws<ArgumentNullException>(
-            () => new ServiceCollection().AddReferenceTokenAuthentication(null!));
+            () => new ServiceCollection().AddPortaReferenceTokenAuthentication(null!));
 
     [Fact]
     public void AddPortaJwtAuthentication_NullConfigureOptions_Throws()
@@ -51,8 +41,8 @@ public class EntryPointNullGuardTests
             () => new ServiceCollection().AddPortaJwtAuthentication(null!));
 
     [Fact]
-    public void AddOidcEndpoints_NullServices_Throws()
-        => Assert.Throws<ArgumentNullException>(() => NullServices.AddOidcEndpoints());
+    public void AddPortaOidcEndpoints_NullServices_Throws()
+        => Assert.Throws<ArgumentNullException>(() => NullServices.AddPortaOidcEndpoints());
 
     [Fact]
     public void UseOidcLogin_NullApp_Throws()

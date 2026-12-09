@@ -10,6 +10,7 @@ using b17s.Porta.Services;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -22,7 +23,7 @@ public class ReferenceTokenAuthProviderTests
     [Fact]
     public void BuildIntrospectionCacheKey_DoesNotContainRawToken()
     {
-        var key = ReferenceTokenAuthProvider.BuildIntrospectionCacheKey(SampleToken);
+        var key = ReferenceTokenAuthProvider.BuildIntrospectionCacheKey(SampleToken, authority: null);
 
         Assert.StartsWith("introspection_", key);
         Assert.DoesNotContain(SampleToken, key);
@@ -33,7 +34,7 @@ public class ReferenceTokenAuthProviderTests
     {
         var expectedDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(SampleToken)));
 
-        var key = ReferenceTokenAuthProvider.BuildIntrospectionCacheKey(SampleToken);
+        var key = ReferenceTokenAuthProvider.BuildIntrospectionCacheKey(SampleToken, authority: null);
 
         Assert.Equal($"introspection_{expectedDigest}", key);
     }
@@ -41,8 +42,8 @@ public class ReferenceTokenAuthProviderTests
     [Fact]
     public void BuildIntrospectionCacheKey_IsDeterministic()
     {
-        var key1 = ReferenceTokenAuthProvider.BuildIntrospectionCacheKey(SampleToken);
-        var key2 = ReferenceTokenAuthProvider.BuildIntrospectionCacheKey(SampleToken);
+        var key1 = ReferenceTokenAuthProvider.BuildIntrospectionCacheKey(SampleToken, authority: null);
+        var key2 = ReferenceTokenAuthProvider.BuildIntrospectionCacheKey(SampleToken, authority: null);
 
         Assert.Equal(key1, key2);
     }
@@ -50,8 +51,8 @@ public class ReferenceTokenAuthProviderTests
     [Fact]
     public void BuildIntrospectionCacheKey_DifferentTokensProduceDifferentKeys()
     {
-        var key1 = ReferenceTokenAuthProvider.BuildIntrospectionCacheKey("token-one");
-        var key2 = ReferenceTokenAuthProvider.BuildIntrospectionCacheKey("token-two");
+        var key1 = ReferenceTokenAuthProvider.BuildIntrospectionCacheKey("token-one", authority: null);
+        var key2 = ReferenceTokenAuthProvider.BuildIntrospectionCacheKey("token-two", authority: null);
 
         Assert.NotEqual(key1, key2);
     }
@@ -178,6 +179,27 @@ public sealed class ReferenceTokenAuthProviderFlowTests
     }
 
     [Fact]
+    public async Task MultiValuedClaims_AreListedValueByValue()
+    {
+        // Introspection results hold an array as its JSON text and scopes space-delimited. The
+        // scheme handler's principal has them as separate claims; so must the auth context, or
+        // GetClaims("role") and User.IsInRole disagree about the same request.
+        var introspector = new FakeIntrospector(_ => Active(claims: new()
+        {
+            ["sub"] = "alice",
+            ["role"] = """["admin","user"]""",
+            ["scope"] = "read write",
+        }));
+        var sut = Build(introspector, OptionsFor(validateAudience: false, validateIssuer: false));
+
+        var ctx = await sut.GetAuthContextAsync(WithAuthHeader(Bearer), TestContext.Current.CancellationToken);
+
+        Assert.Equal(["admin", "user"], ctx.Claims["role"]);
+        Assert.Equal(["read", "write"], ctx.Claims["scope"]);
+        Assert.Equal(["alice"], ctx.Claims["sub"]);
+    }
+
+    [Fact]
     public async Task ValidToken_IntrospectsAndPopulatesContext_AndCachesResult()
     {
         var cache = new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions()));
@@ -215,6 +237,27 @@ public sealed class ReferenceTokenAuthProviderFlowTests
     }
 
     [Fact]
+    public async Task InactiveToken_NegativeCacheWriteFails_RejectedAsInactive_LoggedAsCacheOutage()
+    {
+        // The cache is an optimisation: a failed negative write is a cache outage (13514), not an
+        // introspection error (13504), and the token is rejected either way.
+        var logger = new EventIdRecordingLogger();
+        var introspector = new FakeIntrospector(_ => new ReferenceTokenIntrospectionResult { IsActive = false });
+        var sut = new ReferenceTokenAuthProvider(new ReferenceTokenAuthenticator(
+            introspector,
+            new WriteFailingCache(),
+            logger,
+            new StaticOptionsMonitor<ReferenceTokenAuthOptions>(OptionsFor())));
+
+        var result = await sut.GetAuthContextAsync(WithAuthHeader(Bearer), TestContext.Current.CancellationToken);
+
+        Assert.False(result.IsAuthenticated);
+        Assert.Equal(1, introspector.CallCount);
+        Assert.Contains(13514, logger.EventIds);
+        Assert.DoesNotContain(13504, logger.EventIds);
+    }
+
+    [Fact]
     public async Task NegativeCacheDisabled_RehitsIntrospectionEachCall()
     {
         // NegativeCacheDuration == Zero is the documented opt-out.
@@ -248,7 +291,7 @@ public sealed class ReferenceTokenAuthProviderFlowTests
         // the token authenticates again as soon as the IdP recovers.
         Assert.Equal(2, introspector.CallCount);
         var stored = await cache.GetStringAsync(
-            ReferenceTokenAuthProvider.BuildIntrospectionCacheKey(Token),
+            ReferenceTokenAuthProvider.BuildIntrospectionCacheKey(Token, authority: null),
             TestContext.Current.CancellationToken);
         Assert.Null(stored);
     }
@@ -292,7 +335,7 @@ public sealed class ReferenceTokenAuthProviderFlowTests
         // Old cache shape / partial write must not lock everyone out of login until TTL.
         var cache = new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions()));
         var options = OptionsFor(validateAudience: false, validateIssuer: false);
-        var key = ReferenceTokenAuthProvider.BuildIntrospectionCacheKey(Token);
+        var key = ReferenceTokenAuthProvider.BuildIntrospectionCacheKey(Token, authority: null);
         await cache.SetStringAsync(key, "{not valid json", TestContext.Current.CancellationToken);
 
         var introspector = new FakeIntrospector(_ => Active());
@@ -450,6 +493,24 @@ public sealed class ReferenceTokenAuthProviderFlowTests
     }
 
     [Fact]
+    public async Task InvalidateAsync_WithAuthority_RemovesTheEntryTheVerdictWasCachedUnder()
+    {
+        // The authority is part of the cache key. An eviction that leaves it out removes
+        // nothing, and the logged-out token stays valid until its entry expires.
+        var cache = new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions()));
+        var introspector = new FakeIntrospector(_ => Active());
+        var options = OptionsFor(validateAudience: false, validateIssuer: false);
+        options.Authority = "https://idp.test/";
+        var sut = Build(introspector, options, cache);
+
+        await sut.GetAuthContextAsync(WithAuthHeader(Bearer), TestContext.Current.CancellationToken);
+        await sut.InvalidateAsync(WithAuthHeader(Bearer), TestContext.Current.CancellationToken);
+        await sut.GetAuthContextAsync(WithAuthHeader(Bearer), TestContext.Current.CancellationToken);
+
+        Assert.Equal(2, introspector.CallCount);
+    }
+
+    [Fact]
     public async Task InvalidateAsync_WithoutAuthHeader_IsNoOp()
     {
         var sut = Build(new FakeIntrospector(), new ReferenceTokenAuthOptions());
@@ -458,11 +519,25 @@ public sealed class ReferenceTokenAuthProviderFlowTests
     }
 
     [Fact]
-    public async Task CacheDuration_FloorIs10Seconds_WhenIntrospectedExpiryIsImminent()
+    public async Task CacheDuration_NeverExceedsTheTokensRemainingLifetime()
     {
-        // result.ExpiresAt is "now" — the calculation produces a negative number, the
-        // floor must clamp to 10s rather than persisting a zero/negative TTL that
-        // backends interpret variously.
+        // The 10s floor used to apply even to a token about to expire, so an entry could vouch
+        // for a token up to ten seconds after its exp. The floor is now capped at what is left.
+        var time = new FakeTimeProvider(DateTimeOffset.Parse("2026-05-20T00:00:00Z"));
+        var introspector = new FakeIntrospector(_ => Active(expiresAt: time.GetUtcNow().AddSeconds(4)));
+        var cache = new RecordingDistributedCache();
+        var sut = Build(introspector, OptionsFor(validateAudience: false, validateIssuer: false), cache, time);
+
+        await sut.GetAuthContextAsync(WithAuthHeader(Bearer), TestContext.Current.CancellationToken);
+
+        Assert.NotNull(cache.LastSetOptions);
+        Assert.Equal(TimeSpan.FromSeconds(4), cache.LastSetOptions!.AbsoluteExpirationRelativeToNow);
+    }
+
+    [Fact]
+    public async Task CacheDuration_TokenAlreadyAtExpiry_IsNotCached()
+    {
+        // A zero or negative TTL means different things to different cache backends; skip the write.
         var time = new FakeTimeProvider(DateTimeOffset.Parse("2026-05-20T00:00:00Z"));
         var introspector = new FakeIntrospector(_ => Active(expiresAt: time.GetUtcNow()));
         var cache = new RecordingDistributedCache();
@@ -470,8 +545,7 @@ public sealed class ReferenceTokenAuthProviderFlowTests
 
         await sut.GetAuthContextAsync(WithAuthHeader(Bearer), TestContext.Current.CancellationToken);
 
-        Assert.NotNull(cache.LastSetOptions);
-        Assert.Equal(TimeSpan.FromSeconds(10), cache.LastSetOptions!.AbsoluteExpirationRelativeToNow);
+        Assert.Null(cache.LastSetOptions);
     }
 
     [Fact]
@@ -505,18 +579,33 @@ public sealed class ReferenceTokenAuthProviderFlowTests
     }
 
     [Fact]
-    public async Task CacheDuration_UsesTokenExpiryMinusSkewBuffer_WhenWithinBounds()
+    public async Task CacheDuration_OfALongLivedToken_IsFiveMinutesByDefault()
     {
-        // Expiry 10 minutes out, minus 30s buffer = 9m30s. Below MaxCacheDuration (1h)
-        // and above 10s floor, so the calculated value is used as-is.
+        // A cached "active" keeps a token usable after the IdP revoked it. Unconfigured, that
+        // window is minutes, however long the token itself lives.
         var time = new FakeTimeProvider(DateTimeOffset.Parse("2026-05-20T00:00:00Z"));
-        var introspector = new FakeIntrospector(_ => Active(expiresAt: time.GetUtcNow().AddMinutes(10)));
+        var introspector = new FakeIntrospector(_ => Active(expiresAt: time.GetUtcNow().AddHours(8)));
         var cache = new RecordingDistributedCache();
         var sut = Build(introspector, OptionsFor(validateAudience: false, validateIssuer: false), cache, time);
 
         await sut.GetAuthContextAsync(WithAuthHeader(Bearer), TestContext.Current.CancellationToken);
 
-        Assert.Equal(TimeSpan.FromMinutes(10) - TimeSpan.FromSeconds(30), cache.LastSetOptions!.AbsoluteExpirationRelativeToNow);
+        Assert.Equal(TimeSpan.FromMinutes(5), cache.LastSetOptions!.AbsoluteExpirationRelativeToNow);
+    }
+
+    [Fact]
+    public async Task CacheDuration_UsesTokenExpiryMinusSkewBuffer_WhenWithinBounds()
+    {
+        // Expiry 4 minutes out, minus 30s buffer = 3m30s. Below MaxCacheDuration (5 min)
+        // and above 10s floor, so the calculated value is used as-is.
+        var time = new FakeTimeProvider(DateTimeOffset.Parse("2026-05-20T00:00:00Z"));
+        var introspector = new FakeIntrospector(_ => Active(expiresAt: time.GetUtcNow().AddMinutes(4)));
+        var cache = new RecordingDistributedCache();
+        var sut = Build(introspector, OptionsFor(validateAudience: false, validateIssuer: false), cache, time);
+
+        await sut.GetAuthContextAsync(WithAuthHeader(Bearer), TestContext.Current.CancellationToken);
+
+        Assert.Equal(TimeSpan.FromMinutes(4) - TimeSpan.FromSeconds(30), cache.LastSetOptions!.AbsoluteExpirationRelativeToNow);
     }
 
     [Fact]
@@ -673,6 +762,31 @@ public sealed class ReferenceTokenAuthProviderFlowTests
             Set(key, value, options);
             return Task.CompletedTask;
         }
+    }
+
+    /// <summary>Reads find nothing; every write fails, as with a cache that went down.</summary>
+    private sealed class WriteFailingCache : IDistributedCache
+    {
+        public byte[]? Get(string key) => null;
+        public Task<byte[]?> GetAsync(string key, CancellationToken token = default) => Task.FromResult<byte[]?>(null);
+        public void Refresh(string key) { }
+        public Task RefreshAsync(string key, CancellationToken token = default) => Task.CompletedTask;
+        public void Remove(string key) { }
+        public Task RemoveAsync(string key, CancellationToken token = default) => Task.CompletedTask;
+        public void Set(string key, byte[] value, DistributedCacheEntryOptions options) => throw new InvalidOperationException("cache down");
+        public Task SetAsync(string key, byte[] value, DistributedCacheEntryOptions options, CancellationToken token = default)
+            => Task.FromException(new InvalidOperationException("cache down"));
+    }
+
+    private sealed class EventIdRecordingLogger : ILogger<ReferenceTokenAuthenticator>
+    {
+        public List<int> EventIds { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => EventIds.Add(eventId.Id);
     }
 
     private sealed class StaticOptionsMonitor<T>(T value) : IOptionsMonitor<T>

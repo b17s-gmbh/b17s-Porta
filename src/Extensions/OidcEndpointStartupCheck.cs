@@ -45,18 +45,18 @@ internal sealed class OidcEndpointPipelineRegistry
         }
     }
 
-    public string? GetLoginPath()
+    /// <summary>
+    /// The login path to advertise to clients. Returns <see langword="false"/> when several
+    /// login endpoints are registered and <c>SessionAuthentication.Challenge.LoginPath</c> has to
+    /// pick one; <paramref name="path"/> is <see langword="null"/> when none is registered.
+    /// Never throws: it is called while a 401 or 400 response is being written.
+    /// </summary>
+    public bool TryGetLoginPath(out string? path)
     {
         lock (_gate)
         {
-            return _loginPaths.Count switch
-            {
-                0 => null,
-                1 => _loginPaths.Single(),
-                _ => throw new InvalidOperationException(
-                    "Multiple OIDC login paths are registered. Configure " +
-                    "SessionAuthentication.Challenge.LoginPath to select the path exposed in 401 responses."),
-            };
+            path = _loginPaths.Count == 1 ? _loginPaths.Single() : null;
+            return _loginPaths.Count <= 1;
         }
     }
 

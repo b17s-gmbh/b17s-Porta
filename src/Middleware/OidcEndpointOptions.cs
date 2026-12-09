@@ -197,6 +197,18 @@ public sealed class OidcBackChannelLogoutOptions
     public bool RequireLogoutTypHeader { get; set; } = true;
 
     /// <summary>
+    /// When true, a logout token that carries a <c>sub</c> ends every session of that user,
+    /// also when it names a single session by <c>sid</c>. Default: false - a token with a
+    /// <c>sid</c> ends that session only.
+    ///
+    /// Set it for an IdP that puts <c>sid</c> into logout tokens but not into id_tokens. Porta
+    /// then registers the session under an id of its own, the <c>sid</c> of the logout token
+    /// matches nothing, and the session would stay alive. The price: a back-channel logout
+    /// signs the user out on all devices, not only in the session the IdP ended.
+    /// </summary>
+    public bool TerminateAllSessionsOfSubject { get; set; }
+
+    /// <summary>
     /// Upper bound on how long a consumed <c>jti</c> is kept in the replay cache.
     /// The runtime caches each consumed <c>jti</c> for <c>(token.ValidTo - UtcNow) + ClockSkew</c>,
     /// but if a misconfigured IdP mints a token with no <c>exp</c> claim that value

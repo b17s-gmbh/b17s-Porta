@@ -175,9 +175,9 @@ static void WriteClientFile(string path, OidcClient client)
         Directory.CreateDirectory(dir);
     }
 
-    // Shape mirrors the BFF's OidcAuth config section so it merges cleanly.
+    // Shape mirrors the BFF's SessionAuthentication config section so it merges cleanly.
     var json = JsonSerializer.Serialize(
-        new { OidcAuth = new { client.ClientId, client.ClientSecret } },
+        new { SessionAuthentication = new { client.ClientId, client.ClientSecret } },
         new JsonSerializerOptions { WriteIndented = true });
     File.WriteAllText(path, json);
 }
@@ -189,10 +189,29 @@ static void WriteClientFile(string path, OidcClient client)
 static async Task<HttpResponseMessage> SendAsync(
     HttpClient http, HttpMethod method, string url, string bearer, object body)
 {
-    var req = new HttpRequestMessage(method, url);
-    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", bearer);
-    req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
-    return await http.SendAsync(req);
+    // /debug/healthz answers before the management API is ready to serve: for a few seconds
+    // after start-up it returns 503. Treating that as "the project exists already" sent the
+    // provisioner down the search path, which failed the same way and ended the run.
+    var deadline = DateTime.UtcNow + TimeSpan.FromMinutes(1);
+    while (true)
+    {
+        var req = new HttpRequestMessage(method, url);
+        req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", bearer);
+        req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+
+        var response = await http.SendAsync(req);
+        var notReady = response.StatusCode is System.Net.HttpStatusCode.ServiceUnavailable
+            or System.Net.HttpStatusCode.BadGateway
+            or System.Net.HttpStatusCode.GatewayTimeout;
+        if (!notReady || DateTime.UtcNow >= deadline)
+        {
+            return response;
+        }
+
+        Log($"{method} {new Uri(url).AbsolutePath} returned {(int)response.StatusCode}; Zitadel is not ready yet, retrying.");
+        response.Dispose();
+        await Task.Delay(TimeSpan.FromSeconds(1));
+    }
 }
 
 static async Task WaitForFileAsync(string path, TimeSpan timeout)
@@ -242,7 +261,7 @@ static string? TryReadExistingClientId(string path)
             return null;
         }
         using var doc = JsonDocument.Parse(File.ReadAllText(path));
-        if (doc.RootElement.TryGetProperty("OidcAuth", out var oidc)
+        if (doc.RootElement.TryGetProperty("SessionAuthentication", out var oidc)
             && oidc.TryGetProperty("ClientId", out var id))
         {
             var value = id.GetString();

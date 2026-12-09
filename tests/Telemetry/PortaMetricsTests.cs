@@ -28,7 +28,7 @@ public sealed class PortaMetricsTests
         harness.Metrics.RecordAuthenticationFailure("invalid_token");
         harness.Metrics.RecordAuthenticationFailure("invalid_token", provider: "oidc");
 
-        var emissions = harness.Drain("bff.auth.failures");
+        var emissions = harness.Drain("porta.auth.failures");
         Assert.Equal(2, emissions.Count);
         Assert.Equal(1L, emissions[0].Value);
         Assert.Equal("invalid_token", emissions[0].Tags["reason"]);
@@ -46,7 +46,7 @@ public sealed class PortaMetricsTests
         harness.Metrics.RecordAuthenticationSuccess();
         harness.Metrics.RecordAuthenticationSuccess(provider: "session");
 
-        var emissions = harness.Drain("bff.auth.successes");
+        var emissions = harness.Drain("porta.auth.successes");
         Assert.Equal(2, emissions.Count);
         Assert.False(emissions[0].Tags.ContainsKey("provider"));
         Assert.Equal("session", emissions[1].Tags["provider"]);
@@ -59,7 +59,7 @@ public sealed class PortaMetricsTests
 
         harness.Metrics.RecordAuthenticationChallenge("unauthorized");
 
-        var emission = Assert.Single(harness.Drain("bff.auth.challenges"));
+        var emission = Assert.Single(harness.Drain("porta.auth.challenges"));
         Assert.Equal(1L, emission.Value);
         Assert.Equal("unauthorized", emission.Tags["outcome"]);
     }
@@ -78,8 +78,8 @@ public sealed class PortaMetricsTests
         harness.Metrics.RecordTokenRefresh(success: true);
         harness.Metrics.RecordTokenRefresh(success: false, reason: "invalid_grant");
 
-        Assert.Single(harness.Drain("bff.token.refreshes"));
-        var failures = harness.Drain("bff.token.refresh_failures");
+        Assert.Single(harness.Drain("porta.token.refreshes"));
+        var failures = harness.Drain("porta.token.refresh_failures");
         Assert.Single(failures);
         Assert.Equal("invalid_grant", failures[0].Tags["reason"]);
     }
@@ -92,7 +92,7 @@ public sealed class PortaMetricsTests
         harness.Metrics.RecordTokenRefresh(success: true);
         harness.Metrics.RecordTokenRefresh(success: true, reason: "rotation");
 
-        var emissions = harness.Drain("bff.token.refreshes");
+        var emissions = harness.Drain("porta.token.refreshes");
         Assert.Equal(2, emissions.Count);
         Assert.False(emissions[0].Tags.ContainsKey("reason"));
         Assert.Equal("rotation", emissions[1].Tags["reason"]);
@@ -106,15 +106,15 @@ public sealed class PortaMetricsTests
     public void RecordBackendRequest_2xxStatus_DoesNotIncrementErrorCounter()
     {
         // The `if (statusCode >= 400)` branch is the critical one: a regression that
-        // dropped the guard would inflate bff.backend.errors with every successful
+        // dropped the guard would inflate porta.backend.errors with every successful
         // request. Anchor it for both 2xx and 3xx.
         using var harness = MetricsHarness.Create();
 
         harness.Metrics.RecordBackendRequest("user-svc", "http", 200);
         harness.Metrics.RecordBackendRequest("user-svc", "http", 304);
 
-        Assert.Equal(2, harness.Drain("bff.backend.requests").Count);
-        Assert.Empty(harness.Drain("bff.backend.errors"));
+        Assert.Equal(2, harness.Drain("porta.backend.requests").Count);
+        Assert.Empty(harness.Drain("porta.backend.errors"));
     }
 
     [Fact]
@@ -125,8 +125,8 @@ public sealed class PortaMetricsTests
         harness.Metrics.RecordBackendRequest("user-svc", "http", 404);
         harness.Metrics.RecordBackendRequest("user-svc", "http", 503);
 
-        Assert.Equal(2, harness.Drain("bff.backend.requests").Count);
-        var errors = harness.Drain("bff.backend.errors");
+        Assert.Equal(2, harness.Drain("porta.backend.requests").Count);
+        var errors = harness.Drain("porta.backend.errors");
         Assert.Equal(2, errors.Count);
 
         Assert.Equal("user-svc", errors[0].Tags["service"]);
@@ -141,7 +141,7 @@ public sealed class PortaMetricsTests
 
         harness.Metrics.RecordBackendCallDuration(42.5, "user-svc", "http");
 
-        var emissions = harness.DrainDouble("bff.backend.duration");
+        var emissions = harness.DrainDouble("porta.backend.duration");
         Assert.Single(emissions);
         Assert.Equal(42.5, emissions[0].Value);
         Assert.Equal("user-svc", emissions[0].Tags["service"]);
@@ -153,39 +153,38 @@ public sealed class PortaMetricsTests
     // -----------------------------
 
     [Fact]
-    public void RecordSessionCreated_IncrementsCounterAndActiveSessions()
+    public void RecordSessionCreated_IncrementsTheCounter()
     {
-        // The composite call MUST hit both meters atomically - if the counter
-        // bumped without the active-sessions gauge, gauges drift over a long run.
         using var harness = MetricsHarness.Create();
 
         harness.Metrics.RecordSessionCreated();
 
-        Assert.Single(harness.Drain("bff.session.created"));
-        var actives = harness.Drain("bff.sessions.active");
-        Assert.Single(actives);
-        Assert.Equal(1L, actives[0].Value);
+        Assert.Single(harness.Drain("porta.session.created"));
     }
 
     [Fact]
-    public void RecordSessionInvalidated_TagsReasonOnCounterOnly_DecrementsActiveSessionsUntagged()
+    public void RecordSessionInvalidated_TagsTheReason()
     {
         using var harness = MetricsHarness.Create();
 
         harness.Metrics.RecordSessionInvalidated("logout");
 
-        // The reason belongs on the invalidation counter.
-        var invalidated = harness.Drain("bff.session.invalidated");
+        var invalidated = harness.Drain("porta.session.invalidated");
         Assert.Single(invalidated);
         Assert.Equal("logout", invalidated[0].Tags["reason"]);
+    }
 
-        // The active-sessions gauge must decrement untagged so it nets against the untagged
-        // increment on creation. A reason tag here would split the gauge into per-reason
-        // series that never reconcile with the (untagged) created series.
-        var actives = harness.Drain("bff.sessions.active");
-        Assert.Single(actives);
-        Assert.Equal(-1L, actives[0].Value);
-        Assert.DoesNotContain("reason", actives[0].Tags.Keys);
+    [Fact]
+    public void NoActiveSessionsInstrumentIsEmitted()
+    {
+        // A process-local up/down counter cannot track active sessions: expiry is never
+        // subtracted, replicas disagree, a restart resets it. It was removed rather than kept wrong.
+        using var harness = MetricsHarness.Create();
+
+        harness.Metrics.RecordSessionCreated();
+        harness.Metrics.RecordSessionInvalidated("logout");
+
+        Assert.Empty(harness.Drain("porta.sessions.active"));
     }
 
     // -----------------------------
@@ -200,7 +199,7 @@ public sealed class PortaMetricsTests
         harness.Metrics.IncrementActiveRequests();
         harness.Metrics.DecrementActiveRequests();
 
-        var emissions = harness.Drain("bff.requests.active");
+        var emissions = harness.Drain("porta.requests.active");
         Assert.Equal(2, emissions.Count);
         Assert.Equal(1L, emissions[0].Value);
         Assert.Equal(-1L, emissions[1].Value);
@@ -219,8 +218,8 @@ public sealed class PortaMetricsTests
 
         harness.Metrics.RecordLockCleanup(staleLocksCleaned: 0);
 
-        Assert.Single(harness.Drain("bff.session.lock_cleanup_runs"));
-        Assert.Empty(harness.Drain("bff.session.stale_locks_cleaned"));
+        Assert.Single(harness.Drain("porta.session.lock_cleanup_runs"));
+        Assert.Empty(harness.Drain("porta.session.stale_locks_cleaned"));
     }
 
     [Fact]
@@ -230,8 +229,8 @@ public sealed class PortaMetricsTests
 
         harness.Metrics.RecordLockCleanup(staleLocksCleaned: 3);
 
-        Assert.Single(harness.Drain("bff.session.lock_cleanup_runs"));
-        var stale = harness.Drain("bff.session.stale_locks_cleaned");
+        Assert.Single(harness.Drain("porta.session.lock_cleanup_runs"));
+        var stale = harness.Drain("porta.session.stale_locks_cleaned");
         Assert.Single(stale);
         Assert.Equal(3L, stale[0].Value);
     }
@@ -247,7 +246,7 @@ public sealed class PortaMetricsTests
 
         harness.Metrics.RecordCsrfValidationFailure("missing_token");
 
-        var emissions = harness.Drain("bff.csrf.validation_failures");
+        var emissions = harness.Drain("porta.csrf.validation_failures");
         Assert.Single(emissions);
         Assert.Equal("missing_token", emissions[0].Tags["reason"]);
     }
@@ -259,7 +258,7 @@ public sealed class PortaMetricsTests
 
         harness.Metrics.RecordRequestDuration(12.3, "GET", "/api/users", 200);
 
-        var emissions = harness.DrainDouble("bff.request.duration");
+        var emissions = harness.DrainDouble("porta.request.duration");
         Assert.Single(emissions);
         Assert.Equal(12.3, emissions[0].Value);
         Assert.Equal("GET", emissions[0].Tags["method"]);
@@ -274,7 +273,7 @@ public sealed class PortaMetricsTests
 
         harness.Metrics.RecordTransformationDuration(7.0, "aggregator");
 
-        var emissions = harness.DrainDouble("bff.transformation.duration");
+        var emissions = harness.DrainDouble("porta.transformation.duration");
         Assert.Single(emissions);
         Assert.Equal("aggregator", emissions[0].Tags["strategy"]);
     }
@@ -286,7 +285,7 @@ public sealed class PortaMetricsTests
 
         harness.Metrics.RecordAuthenticationDuration(3.0, "session");
 
-        var emissions = harness.DrainDouble("bff.auth.duration");
+        var emissions = harness.DrainDouble("porta.auth.duration");
         Assert.Single(emissions);
         Assert.Equal("session", emissions[0].Tags["provider"]);
     }
@@ -298,7 +297,7 @@ public sealed class PortaMetricsTests
 
         harness.Metrics.RecordRequestSize(2048, "POST");
 
-        var emissions = harness.DrainLong("bff.request.size");
+        var emissions = harness.DrainLong("porta.request.size");
         Assert.Single(emissions);
         Assert.Equal(2048L, emissions[0].Value);
         Assert.Equal("POST", emissions[0].Tags["method"]);
@@ -311,7 +310,7 @@ public sealed class PortaMetricsTests
 
         harness.Metrics.RecordResponseSize(4096, 200);
 
-        var emissions = harness.DrainLong("bff.response.size");
+        var emissions = harness.DrainLong("porta.response.size");
         Assert.Single(emissions);
         Assert.Equal(4096L, emissions[0].Value);
         Assert.Equal(200, Convert.ToInt32(emissions[0].Tags["status_code"]));

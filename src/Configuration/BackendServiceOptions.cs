@@ -38,8 +38,8 @@ public sealed class BackendServiceOptions
     /// Controls what happens when a request names a specific backend (via
     /// <c>BackendRequest.BackendName</c>) that has no matching entry in <see cref="Backends"/>.
     /// <para>
-    /// Default <c>false</c> (fail closed): the BasicAuth handler sends no <c>Authorization</c>
-    /// header rather than falling back to the global <see cref="BasicAuth"/> default - which could
+    /// Default <c>false</c> (fail closed): the BasicAuth handler fails the call rather than
+    /// falling back to the global <see cref="BasicAuth"/> default - which could
     /// silently forward credentials intended for a different host. Set <c>true</c> to restore the
     /// legacy behaviour where named backends without their own credentials share the global default.
     /// </para>
@@ -67,7 +67,7 @@ public sealed class BackendServiceOptions
     /// <summary>
     /// Controls what happens when a request names a specific backend (via
     /// <c>BackendRequest.BackendName</c>) that has no matching entry in <see cref="ApiKeys"/>.
-    /// Default <c>false</c> (fail closed): the ApiKey handler sends no credential rather than
+    /// Default <c>false</c> (fail closed): the ApiKey handler fails the call rather than
     /// falling back to the global <see cref="ApiKey"/> default - which could silently forward a
     /// key intended for a different host. Set <c>true</c> to let named backends without their own
     /// key share the global default. Requests that carry no backend name always use
@@ -130,7 +130,7 @@ public sealed class ApiKeyOptions
 {
     /// <summary>
     /// The API key value. Secret-classified - never log this value. When empty, the handler
-    /// sends no credential and logs a warning.
+    /// fails the call: a backend that expects a key is not called without one.
     /// </summary>
     public string Token { get; set; } = string.Empty;
 

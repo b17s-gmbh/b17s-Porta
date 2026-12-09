@@ -13,7 +13,7 @@ using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 namespace b17s.Porta.Tests.Services;
 
 /// <summary>
-/// Locks in the DI wiring for <see cref="ReferenceTokenServiceExtensions.AddReferenceTokenService"/>:
+/// Locks in the DI wiring for <see cref="ReferenceTokenServiceExtensions.AddPortaReferenceTokenService"/>:
 /// the named HttpClient name must match <see cref="PortaHttpClients.ReferenceTokenIntrospection"/> exactly,
 /// the standard resilience handler must be wired, and options binding must flow through.
 /// </summary>
@@ -23,7 +23,7 @@ public sealed class ReferenceTokenServiceExtensionsTests
     public void AddReferenceTokenService_RegistersIReferenceTokenService_AsSingleton()
     {
         var sp = BaseServices()
-            .AddReferenceTokenService()
+            .AddPortaReferenceTokenService()
             .BuildServiceProvider();
 
         // Two resolutions inside the same root must be the same instance - singleton
@@ -44,7 +44,7 @@ public sealed class ReferenceTokenServiceExtensionsTests
         // message-handler registration (the standard resilience handler).
         // A name mismatch would silently drop both onto the default unconfigured client.
         var sp = BaseServices()
-            .AddReferenceTokenService()
+            .AddPortaReferenceTokenService()
             .BuildServiceProvider();
 
         var factoryOptions = sp.GetRequiredService<IOptionsMonitor<HttpClientFactoryOptions>>()
@@ -61,7 +61,7 @@ public sealed class ReferenceTokenServiceExtensionsTests
         // setup, not replace it. We assert by observing a custom DefaultRequestHeader
         // that only our callback would have added.
         var sp = BaseServices()
-            .AddReferenceTokenService(
+            .AddPortaReferenceTokenService(
                 configureHttpClient: client => client.DefaultRequestHeaders.Add("X-Test-Header", "marker"))
             .BuildServiceProvider();
 
@@ -79,7 +79,7 @@ public sealed class ReferenceTokenServiceExtensionsTests
         // via IOptionsMonitor; that's the surface ReferenceTokenService reads from on
         // every introspection so it can pick up appsettings reloads.
         var sp = BaseServices()
-            .AddReferenceTokenService(
+            .AddPortaReferenceTokenService(
                 configureOptions: o =>
                 {
                     o.Authority = "https://idp.test";
@@ -104,7 +104,7 @@ public sealed class ReferenceTokenServiceExtensionsTests
         // (AttemptTimeout 10s, SamplingDuration 30s, TotalRequestTimeout 30s) should
         // be reachable via the options resolver. Important: zero would disable timeouts.
         var sp = BaseServices()
-            .AddReferenceTokenService()
+            .AddPortaReferenceTokenService()
             .BuildServiceProvider();
 
         var resilience = sp.GetRequiredService<IOptionsMonitor<HttpStandardResilienceOptions>>()
@@ -121,7 +121,7 @@ public sealed class ReferenceTokenServiceExtensionsTests
         // The configureResilience delegate must run after the default settings so
         // user overrides win. Verify by overriding AttemptTimeout to a distinctive value.
         var sp = BaseServices()
-            .AddReferenceTokenService(
+            .AddPortaReferenceTokenService(
                 configureResilience: r => r.AttemptTimeout.Timeout = TimeSpan.FromSeconds(2))
             .BuildServiceProvider();
 
@@ -146,7 +146,7 @@ public sealed class ReferenceTokenServiceExtensionsTests
             .Build();
 
         var sp = BaseServices()
-            .AddReferenceTokenService(config)
+            .AddPortaReferenceTokenService(config)
             .BuildServiceProvider();
 
         var opts = sp.GetRequiredService<IOptionsMonitor<ReferenceTokenAuthOptions>>().CurrentValue;
@@ -170,7 +170,7 @@ public sealed class ReferenceTokenServiceExtensionsTests
             .Build();
 
         var sp = BaseServices()
-            .AddReferenceTokenService(config, "ReferenceTokenAuth")
+            .AddPortaReferenceTokenService(config, "ReferenceTokenAuth")
             .BuildServiceProvider();
 
         var opts = sp.GetRequiredService<IOptionsMonitor<ReferenceTokenAuthOptions>>().CurrentValue;
@@ -186,8 +186,8 @@ public sealed class ReferenceTokenServiceExtensionsTests
         // registrations or nest a second resilience handler on the named client.
         var services = BaseServices();
 
-        services.AddReferenceTokenService();
-        services.AddReferenceTokenService();
+        services.AddPortaReferenceTokenService();
+        services.AddPortaReferenceTokenService();
 
         Assert.Single(services, d => d.ServiceType == typeof(IReferenceTokenService));
     }
@@ -197,8 +197,8 @@ public sealed class ReferenceTokenServiceExtensionsTests
     {
         var services = BaseServices();
 
-        services.AddReferenceTokenService();
-        services.AddReferenceTokenService();
+        services.AddPortaReferenceTokenService();
+        services.AddPortaReferenceTokenService();
 
         // A duplicated registration accumulates the configure action on the named
         // HttpClientFactoryOptions, doubling the Accept header (and nesting a second
@@ -216,8 +216,8 @@ public sealed class ReferenceTokenServiceExtensionsTests
         // The guard skips re-registration only; options configuration from repeated
         // calls must still flow through the options pipeline.
         var sp = BaseServices()
-            .AddReferenceTokenService(configureOptions: o => o.Authority = "https://idp.first")
-            .AddReferenceTokenService(configureOptions: o => o.ClientId = "second-client")
+            .AddPortaReferenceTokenService(configureOptions: o => o.Authority = "https://idp.first")
+            .AddPortaReferenceTokenService(configureOptions: o => o.ClientId = "second-client")
             .BuildServiceProvider();
 
         var opts = sp.GetRequiredService<IOptionsMonitor<ReferenceTokenAuthOptions>>().CurrentValue;

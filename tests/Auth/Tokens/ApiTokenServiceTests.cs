@@ -36,16 +36,15 @@ public class ApiTokenServiceTests
         var httpContext = new DefaultHttpContext();
 
         // Prime the cache with an expired token that has a refresh token.
-        var expired = new TokenExchangeResponse
+        var expired = new CachedApiToken
         {
             AccessToken = "expired-api-access",
             RefreshToken = "stored-refresh-token",
-            ExpiresIn = 3600,
-            IssuedAt = DateTimeOffset.UtcNow.AddHours(-2), // makes IsExpiredWithSkew true
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1),
         };
-        await storage.SetObjectAsync(httpContext, cacheKey, new Dictionary<string, TokenExchangeResponse>
+        await storage.SetObjectAsync(httpContext, cacheKey, new Dictionary<string, CachedApiToken>
         {
-            [apiConfig.ApiPath] = expired,
+            [ApiTokenService.EntryKey("user-access-token", apiConfig)] = expired,
         });
 
         var capture = new CapturingHandler(new TokenExchangeResponse

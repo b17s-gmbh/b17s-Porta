@@ -84,13 +84,20 @@ internal sealed class IdpDiscoveryHealthCheck(
         var failures = results
             .Where(r => r.Error is not null)
             .Select(r => $"{HostAndPath(r.Url)}: {r.Error}")
-            .Concat(invalidAuthorities.Select(a => $"authority '{a}' is not an absolute URI"))
+            .Concat(invalidAuthorities.Select(setting => $"{setting} is not an absolute URI"))
             .ToList();
 
         if (failures.Count > 0)
         {
+            var exceptions = results.Where(r => r.Exception is not null).Select(r => r.Exception!).ToList();
+            var exception = exceptions.Count switch
+            {
+                0 => null,
+                1 => exceptions[0],
+                _ => new AggregateException("Several IdP discovery probes failed.", exceptions),
+            };
             return new HealthCheckResult(
-                context.Registration.FailureStatus, string.Join("; ", failures), data: data);
+                context.Registration.FailureStatus, string.Join("; ", failures), exception, data);
         }
 
         return HealthCheckResult.Healthy(
@@ -146,10 +153,18 @@ internal sealed class IdpDiscoveryHealthCheck(
         }
         catch (Exception ex)
         {
-            HealthCheckTelemetry.CompleteProbe(activity, success: false, ex.Message);
-            return new ProbeResult(url, null, stopwatch.Elapsed, $"unreachable: {ex.Message}");
+            HealthCheckTelemetry.FailProbe(activity, ex, serviceProvider);
+            // The type, not the message: the message of a connection or TLS failure carries
+            // addresses, ports and certificate details, and the description is what /health
+            // writers and dashboards show. The exception itself goes with the result.
+            return new ProbeResult(url, null, stopwatch.Elapsed, $"unreachable ({DescribeFailure(ex)})", ex);
         }
     }
+
+    private static string DescribeFailure(Exception ex) =>
+        ex is HttpRequestException { HttpRequestError: not HttpRequestError.Unknown } http
+            ? $"{ex.GetType().Name}: {http.HttpRequestError}"
+            : ex.GetType().Name;
 
     private (List<Uri> Urls, List<string> InvalidAuthorities) ResolveProbeUrls()
     {
@@ -159,18 +174,24 @@ internal sealed class IdpDiscoveryHealthCheck(
             return ([new Uri(options.IdpProbeUrl, UriKind.Absolute)], []);
         }
 
-        var authorities = new[]
+        // Keyed by the setting it came from: an authority that is not a URI is reported by that
+        // name, not by its value, which may be anything - a secret pasted into the wrong key included.
+        var authorities = new (string Setting, string? Authority)[]
             {
-                serviceProvider.GetService<IOptions<SessionAuthenticationConfiguration>>()?.Value.Authority,
-                serviceProvider.GetService<IOptions<ReferenceTokenAuthOptions>>()?.Value.Authority,
+                ("SessionAuthentication.Authority",
+                    serviceProvider.GetService<IOptions<SessionAuthenticationConfiguration>>()?.Value.Authority),
+                ("ReferenceTokenAuthOptions.Authority",
+                    serviceProvider.GetService<IOptions<ReferenceTokenAuthOptions>>()?.Value.Authority),
+                ("JwtBearerAuthOptions.Authority",
+                    serviceProvider.GetService<IOptions<JwtBearerAuthOptions>>()?.Value.Authority),
             }
-            .Where(a => !string.IsNullOrWhiteSpace(a))
-            .Select(a => a!.TrimEnd('/'))
-            .Distinct(StringComparer.OrdinalIgnoreCase);
+            .Where(a => !string.IsNullOrWhiteSpace(a.Authority))
+            .Select(a => (a.Setting, Authority: a.Authority!.TrimEnd('/')))
+            .DistinctBy(a => a.Authority, StringComparer.OrdinalIgnoreCase);
 
         var urls = new List<Uri>();
         var invalid = new List<string>();
-        foreach (var authority in authorities)
+        foreach (var (setting, authority) in authorities)
         {
             if (Uri.TryCreate(authority + DiscoveryPath, UriKind.Absolute, out var url))
             {
@@ -178,7 +199,7 @@ internal sealed class IdpDiscoveryHealthCheck(
             }
             else
             {
-                invalid.Add(authority);
+                invalid.Add(setting);
             }
         }
         return (urls, invalid);
@@ -191,5 +212,6 @@ internal sealed class IdpDiscoveryHealthCheck(
     private static string RedirectTarget(Uri? location)
         => location is null ? "<no Location header>" : HostAndPath(location);
 
-    private readonly record struct ProbeResult(Uri Url, int? StatusCode, TimeSpan Elapsed, string? Error);
+    private readonly record struct ProbeResult(
+        Uri Url, int? StatusCode, TimeSpan Elapsed, string? Error, Exception? Exception = null);
 }

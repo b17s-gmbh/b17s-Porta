@@ -212,8 +212,8 @@ public class AccessTokenRefreshServiceTests
 
         await ctx.Service.GetAccessTokenAsync(ctx.HttpContext);
 
-        Assert.Single(harness.Drain("bff.token.refreshes"));
-        Assert.Empty(harness.Drain("bff.token.refresh_failures"));
+        Assert.Single(harness.Drain("porta.token.refreshes"));
+        Assert.Empty(harness.Drain("porta.token.refresh_failures"));
     }
 
     [Fact]
@@ -231,10 +231,10 @@ public class AccessTokenRefreshServiceTests
 
         await ctx.Service.GetAccessTokenAsync(ctx.HttpContext);
 
-        var failures = harness.Drain("bff.token.refresh_failures");
+        var failures = harness.Drain("porta.token.refresh_failures");
         Assert.Single(failures);
         Assert.Equal("invalid_grant", failures[0].Tags["reason"]);
-        Assert.Empty(harness.Drain("bff.token.refreshes"));
+        Assert.Empty(harness.Drain("porta.token.refreshes"));
     }
 
     [Fact]
@@ -265,12 +265,12 @@ public class AccessTokenRefreshServiceTests
     }
 
     [Fact]
-    public async Task GetAccessTokenAsync_NearExpiry_ThreadsRequestAbortedToRefresh()
+    public async Task GetAccessTokenAsync_NearExpiry_RefreshGrantIsNotTiedToTheRequest()
     {
-        // W4: the request-driven refresh path must thread the inbound request's CancellationToken
-        // (HttpContext.RequestAborted) into ITokenRefreshService.RefreshAsync so a hung IdP cannot
-        // block the request past the refresh-lock TTL. Previously the parameterless overload was
-        // used, discarding the token (-> CancellationToken.None).
+        // A refresh grant that reached a rotating IdP has consumed the old refresh token whether
+        // or not the browser is still waiting. Cancelling it with HttpContext.RequestAborted
+        // (as W4 once did, to bound a hung IdP) loses the rotated token and signs the user out on
+        // the next request. The hung-IdP case is bounded by the token client's own timeouts.
         using var cts = new CancellationTokenSource();
         using var ctx = new TestContext
         {
@@ -290,7 +290,7 @@ public class AccessTokenRefreshServiceTests
 
         Assert.Equal("new-access", result.AccessToken);
         Assert.Equal(1, ctx.RefreshCalls);
-        Assert.Equal(cts.Token, ctx.LastRefreshCancellationToken);
+        Assert.Equal(CancellationToken.None, ctx.LastRefreshCancellationToken);
     }
 
     [Fact]
@@ -457,7 +457,7 @@ public class AccessTokenRefreshServiceTests
         await ctx.Service.GetAccessTokenAsync(ctx.HttpContext);
 
         Assert.NotNull(lockSpy.LastKey);
-        Assert.Equal(LogRedaction.FingerprintLockComponent("user", "user-1"), lockSpy.LastKey);
+        Assert.Equal("porta:token_refresh_lock:" + LogRedaction.FingerprintLockComponent("user", "user-1"), lockSpy.LastKey);
         Assert.DoesNotContain("user-1", lockSpy.LastKey);
         // The credential-equivalent session id must never leak into the lock key either.
         Assert.DoesNotContain("bff-session-secret-1234", lockSpy.LastKey);
@@ -479,7 +479,7 @@ public class AccessTokenRefreshServiceTests
         await ctx.Service.GetAccessTokenAsync(ctx.HttpContext);
 
         Assert.NotNull(lockSpy.LastKey);
-        Assert.Equal(LogRedaction.FingerprintLockComponent("bff-session", "bff-session-secret-1234"), lockSpy.LastKey);
+        Assert.Equal("porta:token_refresh_lock:" + LogRedaction.FingerprintLockComponent("bff-session", "bff-session-secret-1234"), lockSpy.LastKey);
         Assert.DoesNotContain("bff-session-secret-1234", lockSpy.LastKey);
     }
 
@@ -556,6 +556,26 @@ public class AccessTokenRefreshServiceTests
         var token = await ctx.Service.ForceRefreshAsync(ctx.HttpContext, staleAccessToken: "rejected-access");
 
         Assert.Equal("already-rotated", token);
+        Assert.Equal(0, ctx.RefreshCalls);
+        Assert.Equal(0, ctx.SignInCalls);
+    }
+
+    [Fact]
+    public async Task ForceRefreshTokensAsync_NoTicketStore_CachedTicketDiffersFromStale_IsFallbackNotRotation()
+    {
+        // Without a ticket store the only ticket is the request's cached authenticate result. It
+        // cannot reflect a rotation - not even one this request made - so a token on it that
+        // differs from the rejected one is older than that one. Reported as a rotation, the
+        // refresh-on-401 retry would resend an already-replaced token.
+        using var ctx = new TestContext
+        {
+            AccessToken = "arrived-with",
+            RefreshToken = "rt",
+        };
+
+        var result = await ctx.Service.ForceRefreshTokensAsync(ctx.HttpContext, staleAccessToken: "rotated-in-this-request");
+
+        Assert.True(result.IsFallback);
         Assert.Equal(0, ctx.RefreshCalls);
         Assert.Equal(0, ctx.SignInCalls);
     }
@@ -670,6 +690,80 @@ public class AccessTokenRefreshServiceTests
         Assert.Equal(0, ctx.SignInCalls);
     }
 
+    [Fact]
+    public async Task Refresh_TicketWriteFailsOnce_IsRetried_AndTheRotatedTokensAreStored()
+    {
+        // After the grant the rotated refresh token exists only in this request. One failed cache
+        // write used to lose it: with rotation, the next refresh got invalid_grant.
+        using var ctx = new TestContext
+        {
+            AccessToken = "stale-access",
+            RefreshToken = "rt",
+            ExpiresAt = DateTimeOffset.UtcNow.AddSeconds(5),
+            RefreshResult = new TokenExchangeResponse { AccessToken = "new-access", RefreshToken = "new-rt", ExpiresIn = 3600 },
+            SignInFailures = 1,
+        };
+
+        var result = await ctx.Service.GetAccessTokenAsync(ctx.HttpContext);
+
+        Assert.Equal("new-access", result.AccessToken);
+        Assert.Equal("new-rt", result.RefreshToken);
+        Assert.Equal(1, ctx.RefreshCalls);
+        Assert.Equal(2, ctx.SignInCalls);
+    }
+
+    [Fact]
+    public async Task Refresh_TicketWriteKeepsFailing_StillHandsTheNewTokensToThisRequest()
+    {
+        // The grant succeeded; the stale token it replaced is what the request used to get back,
+        // and the new access and refresh tokens were thrown away.
+        using var ctx = new TestContext
+        {
+            AccessToken = "stale-access",
+            RefreshToken = "rt",
+            SessionId = "sess-1",
+            ExpiresAt = DateTimeOffset.UtcNow.AddSeconds(5),
+            RefreshResult = new TokenExchangeResponse { AccessToken = "new-access", RefreshToken = "new-rt", IdToken = "new-id", ExpiresIn = 3600 },
+            SignInFailures = int.MaxValue,
+        };
+
+        var result = await ctx.Service.GetAccessTokenAsync(ctx.HttpContext);
+
+        Assert.Equal("new-access", result.AccessToken);
+        Assert.Equal("new-rt", result.RefreshToken);
+        Assert.Equal("new-id", result.IdToken);
+        Assert.False(result.SessionTerminated);
+        Assert.Equal(1, ctx.RefreshCalls);
+        Assert.Equal(3, ctx.SignInCalls);
+        // The new refresh token is valid at the IdP whether or not the ticket holds it; a later
+        // termination of the session must be able to revoke it.
+        var metadataUpdate = Assert.Single(ctx.Sessions.UpdateRefreshTokenCalls);
+        Assert.Equal("sess-1", metadataUpdate.SessionId);
+        Assert.Equal("ENC(new-rt)", metadataUpdate.EncryptedRefreshToken);
+    }
+
+    [Fact]
+    public async Task Refresh_MetadataSyncFails_StillReturnsTheNewTokens()
+    {
+        // The ticket was written; a failed metadata write used to turn that into "serve the
+        // stale token".
+        using var ctx = new TestContext
+        {
+            AccessToken = "stale-access",
+            RefreshToken = "rt",
+            SessionId = "sess-1",
+            ExpiresAt = DateTimeOffset.UtcNow.AddSeconds(5),
+            RefreshResult = new TokenExchangeResponse { AccessToken = "new-access", RefreshToken = "new-rt", ExpiresIn = 3600 },
+        };
+        ctx.Sessions.UpdateRefreshTokenThrows = true;
+
+        var result = await ctx.Service.GetAccessTokenAsync(ctx.HttpContext);
+
+        Assert.Equal("new-access", result.AccessToken);
+        Assert.Equal("new-rt", result.RefreshToken);
+        Assert.Equal(1, ctx.SignInCalls);
+    }
+
     /// <summary>Simulates a lock-acquisition timeout: every acquire reports not acquired.</summary>
     private sealed class NotAcquiredRefreshLock : IRefreshLock
     {
@@ -714,6 +808,9 @@ public class AccessTokenRefreshServiceTests
         // When set, the stubbed refresh throws this instead of returning a result, so we can
         // exercise the catch-handler's cancellation filter.
         public Exception? RefreshThrows { get; init; }
+
+        // How many SignInAsync calls (ticket writes) fail before one succeeds.
+        public int SignInFailures { get; set; }
 
         public int RefreshCalls { get; private set; }
         public CancellationToken LastRefreshCancellationToken { get; private set; }
@@ -778,7 +875,7 @@ public class AccessTokenRefreshServiceTests
             var properties = new AuthenticationProperties();
             if (!string.IsNullOrEmpty(SessionId))
             {
-                properties.Items[".bff.session_id"] = SessionId;
+                properties.Items[".porta.session_id"] = SessionId;
             }
             var tokens = new List<AuthenticationToken>();
             if (!string.IsNullOrEmpty(AccessToken)) tokens.Add(new AuthenticationToken { Name = "access_token", Value = AccessToken });
@@ -818,6 +915,11 @@ public class AccessTokenRefreshServiceTests
             public Task SignInAsync(HttpContext context, string? scheme, ClaimsPrincipal principal, AuthenticationProperties? properties)
             {
                 ctx.RecordSignIn(principal, properties);
+                if (ctx.SignInFailures > 0)
+                {
+                    ctx.SignInFailures--;
+                    throw new InvalidOperationException("ticket store unavailable");
+                }
                 return Task.CompletedTask;
             }
 
@@ -853,13 +955,17 @@ public class AccessTokenRefreshServiceTests
         {
             public List<(string SessionId, string? EncryptedRefreshToken)> UpdateRefreshTokenCalls { get; } = new();
 
+            public bool UpdateRefreshTokenThrows { get; set; }
+
             public Task RegisterSessionAsync(string sessionId, string userId, string? email = null, string? ipAddress = null, string? userAgent = null, string? encryptedRefreshToken = null)
                 => Task.CompletedTask;
 
             public Task UpdateRefreshTokenAsync(string sessionId, string? encryptedRefreshToken)
             {
                 UpdateRefreshTokenCalls.Add((sessionId, encryptedRefreshToken));
-                return Task.CompletedTask;
+                return UpdateRefreshTokenThrows
+                    ? Task.FromException(new InvalidOperationException("metadata store unavailable"))
+                    : Task.CompletedTask;
             }
 
             // Round-trip identity is fine for tests - we just need a non-null, deterministic
@@ -870,14 +976,14 @@ public class AccessTokenRefreshServiceTests
             public Task<IReadOnlyList<SessionInfo>> GetSessionsByEmailAsync(string email, CancellationToken cancellationToken = default)
                 => Task.FromResult<IReadOnlyList<SessionInfo>>(Array.Empty<SessionInfo>());
 
-            public Task<bool> TerminateSessionAsync(string sessionId, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
-                => Task.FromResult(false);
+            public Task<SessionTerminationResult> TerminateSessionAsync(string sessionId, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
+                => Task.FromResult(new SessionTerminationResult(false, SessionTokenRevocation.NotRequested));
 
-            public Task<int> TerminateSessionsByEmailAsync(string email, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
-                => Task.FromResult(0);
+            public Task<SessionsTerminationResult> TerminateSessionsByEmailAsync(string email, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
+                => Task.FromResult(new SessionsTerminationResult(0, 0, 0));
 
-            public Task<int> TerminateSessionsBySubjectAsync(string subject, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
-                => Task.FromResult(0);
+            public Task<SessionsTerminationResult> TerminateSessionsBySubjectAsync(string subject, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
+                => Task.FromResult(new SessionsTerminationResult(0, 0, 0));
 
             public Task TouchSessionAsync(string sessionId) => Task.CompletedTask;
         }

@@ -10,13 +10,16 @@ namespace b17s.Porta.Auth.Tokens;
 /// audience allow-lists) or throwing from the distributed cache (non-positive durations).
 ///
 /// Wired in <see cref="b17s.Porta.Extensions.AuthenticationServiceExtensions"/> via
-/// <c>AddReferenceTokenAuthentication</c> together with <c>ValidateOnStart()</c>. The
+/// <c>AddPortaReferenceTokenAuthentication</c> together with <c>ValidateOnStart()</c>. The
 /// runtime reads these options through <c>IOptionsMonitor.CurrentValue</c> for hot
 /// reload; startup validation covers the initial snapshot only, so a bad appsettings
 /// reload still surfaces at request time.
 /// </summary>
 internal sealed class ReferenceTokenAuthOptionsValidator : IValidateOptions<ReferenceTokenAuthOptions>
 {
+    /// <summary>How the key material is loaded; replaced in tests to observe the loaded signer.</summary>
+    internal Func<PrivateKeyJwtOptions, ClientAssertionSigner> LoadSigner { get; init; } = ClientAssertionSigner.Load;
+
     public ValidateOptionsResult Validate(string? name, ReferenceTokenAuthOptions options)
     {
         var errors = new List<string>();
@@ -35,6 +38,13 @@ internal sealed class ReferenceTokenAuthOptionsValidator : IValidateOptions<Refe
             errors.Add(
                 $"ReferenceTokenAuth.Authority must be an absolute http(s) URL. " +
                 $"Got: '{options.Authority}'.");
+        }
+        else if (authorityUri.Scheme == Uri.UriSchemeHttp && options.RequireHttpsMetadata)
+        {
+            // Discovery refuses this combination, but only when the first token is introspected.
+            errors.Add(
+                "ReferenceTokenAuth.Authority uses http while RequireHttpsMetadata is true. " +
+                "Use an https authority (or, for local development only, set RequireHttpsMetadata=false).");
         }
 
         // An empty header name never matches a request header, so no token would
@@ -56,11 +66,13 @@ internal sealed class ReferenceTokenAuthOptionsValidator : IValidateOptions<Refe
             }
 
             // Load the key now so a missing file, wrong password or broken PEM fails at boot
-            // rather than 401-ing every request at introspection time.
+            // rather than 401-ing every request at introspection time. Only to look at it: the
+            // signer that signs is loaded by the service's own cache, so this one's private key
+            // is released again.
             try
             {
-                ClientAssertionSigner.Load(options.PrivateKeyJwt)
-                    .ResolveClientId(options.ClientId, "ReferenceTokenAuth.ClientId");
+                using var signer = LoadSigner(options.PrivateKeyJwt);
+                signer.ResolveClientId(options.ClientId, "ReferenceTokenAuth.ClientId");
             }
             catch (InvalidOperationException ex)
             {

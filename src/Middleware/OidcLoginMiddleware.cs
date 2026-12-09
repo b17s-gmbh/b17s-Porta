@@ -150,7 +150,7 @@ internal sealed class OidcLoginMiddleware(
         }
 
         var redirectUri = context.Request.Query["redirect_uri"].FirstOrDefault();
-        if (string.IsNullOrEmpty(redirectUri) || !IsValidRedirectUri(redirectUri, _options, context.Request))
+        if (string.IsNullOrEmpty(redirectUri) || !IsValidRedirectUri(redirectUri, _options, context.Request, trustRequestHost: false))
         {
             await WriteErrorAsync(context, 400, "Invalid redirect URI");
             return;
@@ -164,7 +164,11 @@ internal sealed class OidcLoginMiddleware(
         }, context.RequestAborted);
     }
 
-    private bool IsValidRedirectUri(string uri, OidcLoginOptions options, HttpRequest request)
+    // trustRequestHost: an absolute URI may also match the Host of the current request. That is
+    // only sound when the destination is used for this same request's caller. A signed token is
+    // redeemed later by someone else, and the Host header is whatever the signer sent, so signing
+    // accepts relative paths and explicitly allow-listed hosts only.
+    private bool IsValidRedirectUri(string uri, OidcLoginOptions options, HttpRequest request, bool trustRequestHost = true)
     {
         if (string.IsNullOrEmpty(uri))
             return false;
@@ -174,11 +178,15 @@ internal sealed class OidcLoginMiddleware(
         if (uri.StartsWith('/'))
             return RedirectUriValidation.IsSafeRelativeUri(uri);
 
-        if (!Uri.TryCreate(uri, UriKind.Absolute, out var parsedUri))
+        // The raw value is what the browser is redirected to, so it is checked, not the parsed Uri.
+        if (RedirectUriValidation.ContainsUnsafeCharacter(uri)
+            || !Uri.TryCreate(uri, UriKind.Absolute, out var parsedUri))
             return false;
 
         var isLoopback = RedirectUriValidation.IsLocalhost(parsedUri.Host);
-        if (parsedUri.Scheme != "https" && !isLoopback)
+        // https everywhere; plain http only towards a loopback host. Nothing else is a web
+        // destination - `javascript://localhost/...` has a loopback "host" too.
+        if (parsedUri.Scheme != Uri.UriSchemeHttps && !(isLoopback && parsedUri.Scheme == Uri.UriSchemeHttp))
         {
             logger.RedirectUriNotHttps(RedirectUriValidation.StripQueryForLogging(uri));
             return false;
@@ -189,7 +197,8 @@ internal sealed class OidcLoginMiddleware(
         var redirectHostNormalized = RedirectUriValidation.NormalizeHost(parsedUri.Host);
         var redirectPort = parsedUri.IsDefaultPort ? -1 : parsedUri.Port;
         var requestPort = request.Host.Port ?? -1;
-        if (string.Equals(requestHostNormalized, redirectHostNormalized, StringComparison.Ordinal)
+        if (trustRequestHost
+            && string.Equals(requestHostNormalized, redirectHostNormalized, StringComparison.Ordinal)
             && requestPort == redirectPort)
         {
             return true;

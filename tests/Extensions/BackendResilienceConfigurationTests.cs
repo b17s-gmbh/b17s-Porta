@@ -34,12 +34,18 @@ public class BackendResilienceConfigurationTests
         HttpStandardResilienceOptions options,
         int attemptNumber,
         int? budget,
-        Outcome<HttpResponseMessage> outcome)
+        Outcome<HttpResponseMessage> outcome,
+        HttpMethod? method = null,
+        bool retryNonIdempotent = false)
     {
         var context = ResilienceContextPool.Shared.Get(TestContext.Current.CancellationToken);
         try
         {
-            var request = new HttpRequestMessage(HttpMethod.Get, "https://backend.test");
+            var request = new HttpRequestMessage(method ?? HttpMethod.Get, "https://backend.test");
+            if (retryNonIdempotent)
+            {
+                request.Options.Set(BackendCaller.RetryNonIdempotentOption, true);
+            }
             if (budget.HasValue)
             {
                 request.Options.Set(BackendCaller.RetryBudgetOption, budget.Value);
@@ -78,6 +84,50 @@ public class BackendResilienceConfigurationTests
         var shouldRetry = await ShouldRetryAsync(options, attemptNumber, budget, Transient());
 
         Assert.Equal(expected, shouldRetry);
+    }
+
+    [Theory]
+    [InlineData("GET", true)]
+    [InlineData("HEAD", true)]
+    [InlineData("OPTIONS", true)]
+    [InlineData("PUT", true)]
+    [InlineData("DELETE", true)]
+    [InlineData("POST", false)]
+    [InlineData("PATCH", false)]
+    [InlineData("PURGE", false)]
+    public async Task OnlyIdempotentMethodsAreRetried_ByDefault(string method, bool expected)
+    {
+        // A timeout or 5xx does not say whether the backend performed the request; repeating a
+        // POST/PATCH can execute the write twice.
+        var options = Configure(ceiling: 10);
+
+        var shouldRetry = await ShouldRetryAsync(options, attemptNumber: 0, budget: 3, Transient(), new HttpMethod(method));
+
+        Assert.Equal(expected, shouldRetry);
+    }
+
+    [Theory]
+    [InlineData("POST")]
+    [InlineData("PATCH")]
+    public async Task NonIdempotentMethods_AreRetried_WhenTheEndpointOptedIn(string method)
+    {
+        var options = Configure(ceiling: 10);
+
+        Assert.True(await ShouldRetryAsync(
+            options, attemptNumber: 0, budget: 3, Transient(), new HttpMethod(method), retryNonIdempotent: true));
+        // The opt-in does not lift the budget.
+        Assert.False(await ShouldRetryAsync(
+            options, attemptNumber: 3, budget: 3, Transient(), new HttpMethod(method), retryNonIdempotent: true));
+    }
+
+    [Fact]
+    public async Task NonIdempotentMethod_IsNotRetried_OnExceptionOutcomesEither()
+    {
+        var options = Configure(ceiling: 10);
+        var transientException = Outcome.FromException<HttpResponseMessage>(
+            new HttpRequestException("connection reset"));
+
+        Assert.False(await ShouldRetryAsync(options, attemptNumber: 0, budget: 3, transientException, HttpMethod.Post));
     }
 
     [Fact]

@@ -74,6 +74,10 @@ public class RedirectUriValidationTests
     [InlineData("/")]
     [InlineData("/path/to/page?next=%2F%2Fok")] // encoded separators in a later segment/query are same-origin
     [InlineData("/foo%2Fbar")]
+    // Encoded backslashes and control characters in the query or fragment are data, not path.
+    [InlineData("/search?q=C%3A%5Cdocs")]
+    [InlineData("/notes?text=line1%0Aline2")]
+    [InlineData("/page#a%09b%5Cc")]
     public void IsSafeRelativeUri_AcceptsSameOriginRelativePaths(string uri)
     {
         Assert.True(RedirectUriValidation.IsSafeRelativeUri(uri));
@@ -89,6 +93,19 @@ public class RedirectUriValidationTests
     [InlineData("/%5Cevil.com")]
     [InlineData("/%5cevil.com")]
     [InlineData("relative-without-leading-slash")]
+    // Browsers strip TAB/CR/LF before parsing a URL and read a backslash as a slash, so these
+    // resolve to //evil.com although they do not start with "//".
+    [InlineData("/\t/evil.com")]
+    [InlineData("/\n/evil.com")]
+    [InlineData("/\r/evil.com")]
+    [InlineData("/%09/evil.com")]
+    [InlineData("/%0A/evil.com")]
+    [InlineData("/a\\..\\evil.com")]
+    [InlineData("/a%5C..%5Cevil.com")]
+    [InlineData("/a%5C..%5Cevil.com?q=1")]
+    // Raw TAB/CR/LF and backslashes stay refused anywhere, the query included.
+    [InlineData("/search?q=a\nb")]
+    [InlineData("/search?q=C:\\docs")]
     public void IsSafeRelativeUri_RejectsExternalOriginVariants(string uri)
     {
         Assert.False(RedirectUriValidation.IsSafeRelativeUri(uri));

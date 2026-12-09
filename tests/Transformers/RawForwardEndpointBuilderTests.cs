@@ -47,10 +47,10 @@ public class RawForwardEndpointBuilderTests
         var builder = CreateBuilder(registry)
             .FromRoute("GET", "/api/things")
             .ToBackend("GET", "https://backend.example.com/things")
-            .WithBackendAuth("BAsicAUth"); // typo: should be "BasicAuth"
+            .WithBackendAuth("BasicAuthh"); // typo: should be "BasicAuth"
 
         var ex = Assert.Throws<InvalidOperationException>(() => builder.Build());
-        Assert.Contains("BAsicAUth", ex.Message);
+        Assert.Contains("BasicAuthh", ex.Message);
         Assert.Contains("Unknown backend auth policy", ex.Message);
     }
 

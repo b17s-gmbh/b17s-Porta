@@ -89,7 +89,9 @@ public sealed class TokenExchangeResponse
     public string? Scope { get; set; }
 
     /// <summary>
-    /// When this token response was issued (for cache TTL calculation)
+    /// When this token response was received (for cache TTL calculation). Stamped by Porta when
+    /// the response is read; not part of the wire format, so nothing a token endpoint sends can
+    /// set it.
     /// </summary>
     [JsonIgnore]
     public DateTimeOffset IssuedAt { get; set; } = DateTimeOffset.UtcNow;

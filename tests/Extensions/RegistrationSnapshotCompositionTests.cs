@@ -68,6 +68,35 @@ public class RegistrationSnapshotCompositionTests
     }
 
     [Fact]
+    public void AddPortaAuthentication_ConfigurationOverload_IsReloadAware()
+    {
+        var configuration = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .Add(new Microsoft.Extensions.Configuration.Memory.MemoryConfigurationSource
+            {
+                InitialData = new Dictionary<string, string?>
+                {
+                    ["SessionAuthentication:Authority"] = "https://idp.example.com",
+                    ["SessionAuthentication:ClientId"] = "porta",
+                    ["SessionAuthentication:ClientSecret"] = "v1",
+                },
+            })
+            .Build();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddPortaAuthentication(configuration);
+
+        var sp = services.BuildServiceProvider();
+        var monitor = sp.GetRequiredService<IOptionsMonitor<SessionAuthenticationConfiguration>>();
+        Assert.Equal("v1", monitor.CurrentValue.ClientSecret);
+
+        configuration.Providers.First().Set("SessionAuthentication:ClientSecret", "v2");
+        configuration.Reload();
+
+        Assert.Equal("v2", monitor.CurrentValue.ClientSecret);
+    }
+
+    [Fact]
     public void AddPortaCore_PostConfigure_ComposesOntoBackendHttpClientTimeout()
     {
         var services = new ServiceCollection();

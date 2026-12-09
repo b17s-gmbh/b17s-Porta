@@ -11,7 +11,7 @@ The framework uses `IAuthenticationProvider` to expose user identity to transfor
 | Provider | Use Case | Token Refresh |
 |----------|----------|---------------|
 | `SessionAuthProvider` | Reads the cookie auth ticket populated by the framework's OIDC handler. Default when you call `AddPortaAuthentication`. | Yes (via `IAccessTokenRefreshService`) |
-| `ReferenceTokenAuthProvider` | Reference token validation via introspection, in-pipeline only (`AddReferenceTokenAuthentication`) — resolves `AuthContext` but does **not** set `HttpContext.User`. Recommended for API-style callers. | No |
+| `ReferenceTokenAuthProvider` | Reference token validation via introspection, in-pipeline only (`AddPortaReferenceTokenAuthentication`) — resolves `AuthContext` but does **not** set `HttpContext.User`. Recommended for API-style callers. | No |
 | `JwtBearerAuthProvider` | Inbound JWT validation via OIDC discovery / JWKS (opt-in fallback, `AddPortaJwtAuthentication`) | No |
 
 The provider classes are internal. Register them through the extension methods named above; their names identify them in logs and in the `provider` telemetry tag.
@@ -128,7 +128,7 @@ builder.Services.AddPortaReferenceTokenScheme(options =>
 The introspection `HttpClient` uses the standard resilience pipeline (retry + circuit breaker + timeouts; attempt timeout 10 s, total request timeout 30 s by default). Override it via the optional `configureResilience` parameter:
 
 ```csharp
-builder.Services.AddReferenceTokenAuthentication(
+builder.Services.AddPortaReferenceTokenAuthentication(
     options => { /* ... */ },
     configureResilience: r => r.AttemptTimeout.Timeout = TimeSpan.FromSeconds(5));
 ```
@@ -150,7 +150,7 @@ Without these checks, **any active token issued by the same authority for any ot
 | Option | Default | Description |
 |--------|---------|-------------|
 | `DefaultCacheDuration` | `5 minutes` | Cache duration when the introspection response has no `exp` claim. |
-| `MaxCacheDuration` | `1 hour` | Upper bound on cache duration regardless of token lifetime. |
+| `MaxCacheDuration` | `5 minutes` | Longest time an *active* introspection result is cached, however long the token lives. Also the upper bound on how long a revocation at the IdP takes to reach Porta. |
 | `NegativeCacheDuration` | `30 seconds` | How long an *inactive* introspection result is cached before re-introspecting. Trade-off below. |
 
 #### `NegativeCacheDuration` trade-off
@@ -169,14 +169,15 @@ the next live introspection runs. That is *not* a security issue per se
 (rejected stays rejected), but for a token that **was active and is then
 revoked**, the previous *positive* result remains cached until its own
 positive TTL expires - so revocation latency is bounded by
-`min(DefaultCacheDuration, MaxCacheDuration, token's own exp)`, not by
+`min(MaxCacheDuration, token's own exp)` (or `DefaultCacheDuration` when the
+response carries no `exp`), not by
 `NegativeCacheDuration`.
 
 Set lower (e.g. `5 seconds`) if you need IdP-side revocation to take effect
 faster and can absorb the extra introspection traffic. Set higher
 (`60 seconds`, `120 seconds`) if your IdP is rate-limited or expensive
 (commercial per-call pricing) and you accept that an active token remains
-usable for up to `DefaultCacheDuration` after revocation regardless.
+usable for up to `MaxCacheDuration` after revocation regardless.
 
 The introspection cache key is always the SHA-256 hash of the access token - keys look like `introspection_{SHA256-hex}`, never `introspection_{raw-token}`. This prevents anyone with read access to the cache (co-tenants on a shared Redis instance, operators running `KEYS`/`SCAN`/`MONITOR`, anyone who can read a backup or replica) from enumerating live bearer tokens and replaying them against a resource server. Both reads and invalidations use the same hashed key, so this is transparent to callers and not configurable.
 
@@ -202,7 +203,7 @@ builder.Services.AddPortaJwtAuthentication(options =>
 });
 ```
 
-`AddPortaJwtAuthentication` can be combined with `AddPortaAuthentication` (or its `AddPortaOidcAuth` alias), `AddReferenceTokenAuthentication`, and `AddPortaAuthProvider<T>`. See [Combining authentication providers](#combining-authentication-providers) below for resolution semantics.
+`AddPortaJwtAuthentication` can be combined with `AddPortaAuthentication`, `AddPortaReferenceTokenAuthentication`, and `AddPortaAuthProvider<T>`. See [Combining authentication providers](#combining-authentication-providers) below for resolution semantics.
 
 The JwtBearer handler binds from the composed options pipeline, so `services.Configure<JwtBearerAuthOptions>(...)` / `PostConfigure<JwtBearerAuthOptions>(...)` registered before or after this call (e.g. injecting the authority from a secret store) is honored.
 
@@ -214,10 +215,10 @@ Signing keys come from the OIDC discovery document at `{Authority}/.well-known/o
 
 | Option | Default | Notes |
 |--------|---------|-------|
-| `ValidateIssuer` | `true` | Falls back to the issuer in OIDC metadata when `ValidIssuers` is empty. |
+| `ValidateIssuer` | `true` | Falls back to the issuer in OIDC metadata when `ValidIssuers` is empty. Outside Development `false` refuses to start unless `AcknowledgeDisabledJwtIssuerValidation(...)` is called. |
 | `ValidateAudience` | `true` | At least one entry in `ValidAudiences` must match the token's `aud`. |
 | `ValidateLifetime` | `true` | Honors `exp`/`nbf` plus `ClockSkew`. |
-| `RequireHttpsMetadata` | `true` | Disable only for local dev against a non-HTTPS IdP. |
+| `RequireHttpsMetadata` | `true` | Disable only for local dev against a non-HTTPS IdP; outside Development `false` refuses to start unless `AcknowledgeHttpIdpMetadata(...)` is called. |
 | `ClockSkew` | `30 seconds` | Allowed drift when validating `exp`/`nbf`. |
 
 #### Backend authentication interplay
@@ -298,7 +299,7 @@ So whether the gate and the provider line up depends on how your auth is registe
 | `AddPortaAuthentication` (cookie + OIDC) | ✅ | ✅ | ✅ — no extra action |
 | `AddPortaJwtAuthentication` (JWT bearer) | ✅ | ✅ | ✅ — no extra action |
 | **`AddPortaReferenceTokenScheme`** (opaque token) | ✅ | ✅ | ✅ — no extra action |
-| `AddReferenceTokenAuthentication` (provider only) | ❌ | ❌ | ❌ — gate 401s first |
+| `AddPortaReferenceTokenAuthentication` (provider only) | ❌ | ❌ | ❌ — gate 401s first |
 | Custom `IAuthenticationProvider` (API key, HMAC, …) | ❌ | ❌ | ❌ — gate 401s first |
 
 For the two ❌ rows the provider authenticates **in-pipeline only**, so the default identity gate short-circuits with `401` before the provider is consulted — even when the request carries a perfectly valid token. (Porta logs a `Critical` startup warning when an endpoint requires a principal but no scheme is registered, so this doesn't stay silent.) You have two ways to fix it:
@@ -317,7 +318,7 @@ app.MapPassThrough<DataResponse>()
 
 **Option B — register a real scheme (recommended when you want `RequireAuthorization` to work).** A scheme populates `HttpContext.User`, so the identity gate passes normally, your `IAuthenticationProvider` reads the already-validated principal/token for backend forwarding, and `.RequireAuth("policy")`, fallback policies, and group conventions all behave as a vanilla ASP.NET app expects.
 
-For **opaque / reference tokens**, this is built in — swap `AddReferenceTokenAuthentication` for `AddPortaReferenceTokenScheme`:
+For **opaque / reference tokens**, this is built in — swap `AddPortaReferenceTokenAuthentication` for `AddPortaReferenceTokenScheme`:
 
 ```csharp
 builder.Services.AddPortaReferenceTokenScheme(options =>
@@ -429,6 +430,8 @@ When a backend returns `401` on a user-token policy, Porta treats it as a stale-
 
 The `ClientCredentials` policy has the analogous behavior under the same flag: on a backend `401` the cached machine-to-machine token is discarded and the call retried **once** with a freshly minted token (covers revoked tokens and rotated signing keys). A second `401` surfaces unchanged - a fresh token being rejected means the problem is not staleness. `BasicAuth`/`ApiKey`/`None` are never retried; re-minting cannot fix static credentials.
 
+Raw calls (`MapRawForward`, `CallRawAsync`) do not take part in this recovery.
+
 ### Claims refresh on token refresh
 
 Every successful token refresh also updates the session (cookie) principal's **claims** from the new `id_token`, when the IdP returns one with the refresh response - so IdP-side changes (roles granted or revoked, renamed users) propagate to the BFF without a re-login. On by default; opt out with `PortaCore:RefreshClaimsFromIdToken = false` to keep login-time claims for the whole session.
@@ -436,7 +439,8 @@ Every successful token refresh also updates the session (cookie) principal's **c
 Semantics:
 
 - For every claim **type** the new `id_token` carries, the session's claims of that type are replaced with the new values - multi-value types (roles) are replaced as a set, so revoked values disappear.
-- Types the new `id_token` does **not** carry stay untouched: IdPs commonly issue leaner id_tokens on refresh than at login, and treating absence as revocation would silently strip login-only claims. To *revoke* a claim, the IdP must re-assert the type with the remaining values (an empty set cannot be expressed; model "no roles" as a role claim with a sentinel or opt for short session lifetimes).
+- Types the new `id_token` does **not** carry stay untouched: IdPs commonly issue leaner id_tokens on refresh than at login, and treating absence as revocation would silently strip login-only claims.
+- A type the new `id_token` carries **explicitly empty** - an empty array (`"roles": []`) or `null` - removes the session's claims of that type. That is how an IdP expresses "no roles left"; an IdP that drops the claim altogether instead cannot be told apart from a lean refresh token, and the last values stay until the next login.
 - OIDC protocol and login-time claims (`iss`, `aud`, `nonce`, `auth_time`, `amr`, `acr`, `sid`, ...) are never copied. Principals built with ASP.NET's default inbound claim mapping are handled - a raw `role` in the id_token updates the mapped `ClaimTypes.Role` the cookie actually carries.
 - Per OIDC Core §12.2 the new id_token's `iss` and `sub` must match the session's previous id_token (falling back to the principal's subject). On mismatch - or an unparsable token - the claims update is skipped with a warning (`EventId 14406`) and the rotated tokens are stored normally. The signature is not re-validated: the token arrived over the BFF's own client-authenticated TLS channel to the token endpoint, the same trust that accepts the rotated access token.
 
@@ -527,7 +531,7 @@ These chain off each `ToGet/ToPost/...` in the `ToBackends(configure => ...)` bu
 | `.WithUserToken()` | Forward user's OAuth token to trusted internal services |
 | `.WithTokenExchange(audience)` | Exchange user token for backend-specific token |
 | `.WithTimeout(timespan)` | Set custom timeout (chainable with above) |
-| `.WithRetries(maxAttempts)` | Enable automatic retries for transient failures |
+| `.WithRetries(maxAttempts)` | Enable automatic retries for transient failures (idempotent methods only; `retryNonIdempotent: true` includes `POST`/`PATCH`) |
 
 ### Fallback Authentication
 

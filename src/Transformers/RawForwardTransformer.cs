@@ -40,10 +40,12 @@ namespace b17s.Porta.Transformers;
 ///     }
 /// }
 ///
-/// // Register and use
+/// // Register and use. X-Tenant-Id is the BFF's to set: StripClientHeaders keeps the client's
+/// // own copy from reaching the backend when the user has no tenant claim.
 /// app.MapRawForward&lt;SecureFileTransformer&gt;()
 ///     .FromRoute("GET", "/api/secure-files/{id}")
 ///     .ToBackend("GET", "https://files.internal/files/{id}")
+///     .StripClientHeaders(["X-Tenant-Id"])
 ///     .Build();
 /// </code>
 /// </example>
@@ -62,6 +64,14 @@ public abstract class RawForwardTransformer : IRawTransformer
     ///   <item><description>Add correlation ID: <c>request.Headers.Add("X-Correlation-Id", Activity.Current?.Id)</c></description></item>
     ///   <item><description>Modify query string: Append parameters based on context</description></item>
     /// </list>
+    /// <para>
+    /// <paramref name="request"/> already carries the client headers that will be forwarded. A
+    /// value added here to a header the client also sent replaces the client's values instead of
+    /// joining them; to combine on purpose, read the client value from
+    /// <see cref="TransformerContext.RequestHeaders"/> and set one combined value. A header this
+    /// hook only sets conditionally still arrives from the client when the condition is false -
+    /// name it in <c>StripClientHeaders(...)</c> on the endpoint if the backend trusts it.
+    /// </para>
     /// </remarks>
     protected virtual void ModifyRequest(HttpRequestMessage request, TransformerContext context)
     {

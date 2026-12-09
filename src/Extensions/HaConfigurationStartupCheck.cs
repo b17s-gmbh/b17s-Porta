@@ -16,10 +16,12 @@ namespace b17s.Porta.Extensions;
 /// <list type="bullet">
 ///   <item>Warns when no shared <see cref="Microsoft.Extensions.Caching.Distributed.IDistributedCache"/>
 ///   (Redis/Valkey) is registered.</item>
-///   <item>Warns when shared Data Protection key persistence is not configured.</item>
-///   <item>Throws (in non-Development environments) when Data Protection persistence is configured
-///   but neither a key-encryption callback was supplied nor
-///   <see cref="DataProtectionExtensions.AcknowledgeUnencryptedDataProtectionKeys"/> was called.
+///   <item>Warns when shared Data Protection key persistence is not configured - neither through
+///   an <c>AddPortaDataProtection*</c> helper nor directly on the framework builder
+///   (<c>AddDataProtection().PersistKeysTo…()</c>).</item>
+///   <item>Throws (in non-Development environments) when Data Protection persistence is configured,
+///   by either route, but no key encryptor is effective and
+///   <see cref="DataProtectionExtensions.AcknowledgeUnencryptedDataProtectionKeys"/> was not called.
 ///   Warns instead in Development so dev loops are not broken.</item>
 ///   <item>Throws (in non-Development environments) when a key-encryption callback <em>was</em>
 ///   supplied but registered no <see cref="Microsoft.AspNetCore.DataProtection.XmlEncryption.IXmlEncryptor"/>
@@ -45,7 +47,15 @@ internal sealed class HaConfigurationStartupCheck(
     public Task StartAsync(CancellationToken cancellationToken)
     {
         var distributedCacheConfigured = IsRealDistributedCacheConfigured();
-        var dataProtectionPersistenceConfigured = DataProtectionExtensions.IsConfigured(services);
+        // Persistence and encryption are read from the effective KeyManagementOptions, not only
+        // from the markers the AddPortaDataProtection* helpers leave behind: the same setup written
+        // with the framework's own AddDataProtection().PersistKeysTo…() must be seen - and held to
+        // the same rule - or the check would report "not configured" for keys that sit in a
+        // shared store in plaintext.
+        var keyManagement = services.GetService<IOptions<KeyManagementOptions>>()?.Value;
+        var dataProtectionPersistenceConfigured =
+            DataProtectionExtensions.IsConfigured(services) || keyManagement?.XmlRepository is not null;
+        var dataProtectionKeyEncryptorRegistered = keyManagement?.XmlEncryptor is not null;
         var dataProtectionKeysEncryptionAttested = DataProtectionExtensions.IsKeysEncryptionAttested(services);
         var dataProtectionKeysEncryptionAcknowledged = DataProtectionExtensions.IsUnencryptedAcknowledged(services);
         var distributedRefreshLockConfiguredOrAcknowledged =
@@ -66,10 +76,15 @@ internal sealed class HaConfigurationStartupCheck(
             // full-disk encryption). Nothing to verify - the choice is reviewable at
             // the call site via the recorded reason.
         }
+        else if (dataProtectionKeyEncryptorRegistered)
+        {
+            // A key encryptor is effective, however it was registered (a protectKeys action, or
+            // ProtectKeysWith… called directly on the framework builder).
+        }
         else if (!dataProtectionKeysEncryptionAttested)
         {
-            // Persistence is on but the operator did not promise key encryption at rest
-            // (no protectKeys action passed, no AcknowledgeUnencryptedDataProtectionKeys call).
+            // Persistence is on but no key encryptor is registered and the operator did not
+            // acknowledge that (no AcknowledgeUnencryptedDataProtectionKeys call).
             // In a real environment that's a credential-equivalent leak waiting to happen -
             // anyone who reads the keys table/blob can decrypt every active session.
             if (environment.IsDevelopment())
@@ -83,12 +98,13 @@ internal sealed class HaConfigurationStartupCheck(
                     "Porta: Data Protection key persistence is configured without key encryption at rest. " +
                     "Pass a protectKeys action that calls a ProtectKeysWith… extension " +
                     "(certificate, Azure Key Vault, AWS KMS, DPAPI) to AddPortaDataProtectionWithEntityFrameworkStore " +
-                    "or AddPortaDataProtectionPersistence. For local dev or a single-box deployment with full-disk " +
+                    "or AddPortaDataProtectionPersistence, or call it on the builder returned by " +
+                    "services.AddDataProtection(). For local dev or a single-box deployment with full-disk " +
                     "encryption, call services.AcknowledgeUnencryptedDataProtectionKeys(reason: \"…\") to opt out " +
                     "explicitly. See docs/ha-deployment.md.");
             }
         }
-        else if (!IsKeyEncryptorRegistered())
+        else
         {
             // A protectKeys action was supplied (attestation present) but, now that the
             // container is built and the effective KeyManagementOptions are bound, no
@@ -172,16 +188,6 @@ internal sealed class HaConfigurationStartupCheck(
         }
         return RefreshLockExtensions.IsInProcessRefreshLockAcknowledged(services);
     }
-
-    /// <summary>
-    /// Best-effort verification that a key encryptor is actually wired. Resolving
-    /// <see cref="IOptions{KeyManagementOptions}"/> runs every <c>IConfigureOptions</c>
-    /// (including the one a <c>ProtectKeysWith…</c> extension registers), so
-    /// <see cref="KeyManagementOptions.XmlEncryptor"/> reflects the effective configuration
-    /// rather than the registration-time attestation marker.
-    /// </summary>
-    private bool IsKeyEncryptorRegistered() =>
-        services.GetService<IOptions<KeyManagementOptions>>()?.Value.XmlEncryptor is not null;
 }
 
 internal static partial class HaConfigurationStartupCheckLogging

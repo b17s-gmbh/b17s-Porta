@@ -45,7 +45,9 @@ internal sealed class OidcBackChannelLogoutMiddleware(
     /// Handles an IdP-initiated back-channel logout request. Requests to other paths pass through.
     /// At the configured path the middleware validates the posted <c>logout_token</c> JWT (content
     /// type, size, signature, <c>typ</c>, <c>events</c>, and <c>jti</c> replay protection), then
-    /// terminates the matching session(s) by <c>sid</c> or, failing that, by <c>sub</c>.
+    /// terminates the matching session(s) by <c>sid</c> or, failing that, by <c>sub</c>. With
+    /// <see cref="OidcBackChannelLogoutOptions.TerminateAllSessionsOfSubject"/> a token carrying
+    /// both ends every session of <c>sub</c>.
     /// </summary>
     /// <param name="context">The current HTTP context.</param>
     /// <param name="discoveryService">Resolves the IdP signing keys used to validate the logout token.</param>
@@ -69,6 +71,9 @@ internal sealed class OidcBackChannelLogoutMiddleware(
             return;
         }
 
+        // OIDC Back-Channel Logout 1.0 §2.8: the response SHOULD NOT be cached.
+        context.Response.Headers.CacheControl = "no-store";
+
         // Back-channel logout must be POST
         if (!HttpMethods.IsPost(context.Request.Method))
         {
@@ -83,7 +88,8 @@ internal sealed class OidcBackChannelLogoutMiddleware(
         // types before touching the body - this endpoint is anonymous, so any
         // body work an attacker can force on us must be bounded.
         var contentType = context.Request.ContentType ?? string.Empty;
-        if (!contentType.StartsWith("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase))
+        if (!Microsoft.Net.Http.Headers.MediaTypeHeaderValue.TryParse(contentType, out var mediaType)
+            || !mediaType.MediaType.Equals("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase))
         {
             logger.InvalidContentType(contentType);
             context.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
@@ -106,7 +112,7 @@ internal sealed class OidcBackChannelLogoutMiddleware(
             return;
         }
 
-        using var activity = PortaActivitySource.Source.StartActivity("bff.backchannel_logout");
+        using var activity = PortaActivitySource.Source.StartActivity("porta.backchannel_logout");
         logger.BackChannelLogoutReceived(context.Connection.RemoteIpAddress);
 
         // Read the logout_token from the form body with tight limits. The spec
@@ -123,7 +129,21 @@ internal sealed class OidcBackChannelLogoutMiddleware(
             ValueCountLimit = 4,
             MultipartBodyLengthLimit = options.MaxRequestBodyBytes,
         };
-        var form = await context.Request.ReadFormAsync(formOptions, context.RequestAborted);
+        IFormCollection form;
+        try
+        {
+            form = await context.Request.ReadFormAsync(formOptions, context.RequestAborted);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or BadHttpRequestException or InvalidOperationException)
+        {
+            // Too many fields, an over-long key, a truncated body: the caller's mistake, and this
+            // endpoint is anonymous - it must not be a way to produce 500s and stack traces.
+            logger.LogoutTokenMissing();
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            await context.Response.WriteAsJsonAsync(new { error = "Malformed request body" }, context.RequestAborted);
+            return;
+        }
+
         var logoutToken = form["logout_token"].FirstOrDefault();
 
         if (string.IsNullOrEmpty(logoutToken))
@@ -187,6 +207,48 @@ internal sealed class OidcBackChannelLogoutMiddleware(
                 return;
             }
 
+            // Terminate first, record the jti afterwards. TerminateSessionAsync returns false
+            // only when the teardown itself failed (an unknown session is a success), and the
+            // by-subject path throws in that case. Recording the jti up front would turn such a
+            // failure into a 200 the IdP never retries - and reject its retry as a replay.
+            // Termination is idempotent, so two deliveries racing past the check above is harmless.
+            // Not tied to the request: an IdP that drops the connection early must not leave the
+            // session half torn down.
+            var terminatedCount = 0;
+            if (!string.IsNullOrEmpty(sessionId))
+            {
+                logger.TerminatingSessionById(LogRedaction.RedactSessionId(sessionId));
+                var result = await sessionManagement.TerminateSessionAsync(sessionId, revokeTokens: false, CancellationToken.None, reason: "backchannel");
+                if (!result.Terminated)
+                {
+                    throw new SessionTerminationFailedException(1);
+                }
+
+                terminatedCount = 1;
+
+                // The sid names a session only where the id_token carried it too. Where the IdP
+                // leaves sid out of id_tokens, the session is registered under an id Porta
+                // minted, and ending the sid above found nothing - reported as done, as an
+                // unknown id is. TerminateAllSessionsOfSubject is the opt-in for such an IdP:
+                // every session of the token's sub ends.
+                if (options.TerminateAllSessionsOfSubject && !string.IsNullOrEmpty(subject))
+                {
+                    logger.TerminatingSessionsBySubject(subject, LogRedaction.FingerprintSubject(subject));
+                    terminatedCount += (await sessionManagement.TerminateSessionsBySubjectAsync(
+                        subject, revokeTokens: false, CancellationToken.None, reason: "backchannel")).TerminatedCount;
+                }
+            }
+            else if (!string.IsNullOrEmpty(subject))
+            {
+                // If only sub is provided, look up sessions via the subject (sub) index.
+                // The OIDC `sub` claim is an opaque IdP-scoped identifier (typically a UUID)
+                // and must not be looked up via the email index - doing so would silently
+                // fail to terminate sessions in the common case (sub != email), bypassing
+                // the IdP-initiated logout security control.
+                logger.TerminatingSessionsBySubject(subject, LogRedaction.FingerprintSubject(subject));
+                terminatedCount = (await sessionManagement.TerminateSessionsBySubjectAsync(subject, revokeTokens: false, CancellationToken.None, reason: "backchannel")).TerminatedCount;
+            }
+
             // Mark the jti as consumed for the remaining lifetime of the token plus
             // the configured clock skew, so a token cannot be replayed within its
             // accepted-validity window even on a different node. Clamp the TTL: a
@@ -204,26 +266,9 @@ internal sealed class OidcBackChannelLogoutMiddleware(
                     replayKey,
                     [1],
                     new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl },
-                    context.RequestAborted);
-            }
-
-            // Terminate the session
-            var terminatedCount = 0;
-            if (!string.IsNullOrEmpty(sessionId))
-            {
-                logger.TerminatingSessionById(LogRedaction.RedactSessionId(sessionId));
-                var success = await sessionManagement.TerminateSessionAsync(sessionId, revokeTokens: false, context.RequestAborted, reason: "backchannel");
-                terminatedCount = success ? 1 : 0;
-            }
-            else if (!string.IsNullOrEmpty(subject))
-            {
-                // If only sub is provided, look up sessions via the subject (sub) index.
-                // The OIDC `sub` claim is an opaque IdP-scoped identifier (typically a UUID)
-                // and must not be looked up via the email index - doing so would silently
-                // fail to terminate sessions in the common case (sub != email), bypassing
-                // the IdP-initiated logout security control.
-                logger.TerminatingSessionsBySubject(subject, LogRedaction.FingerprintSubject(subject));
-                terminatedCount = await sessionManagement.TerminateSessionsBySubjectAsync(subject, revokeTokens: false, context.RequestAborted, reason: "backchannel");
+                    // Like the termination above: an IdP that has already hung up must not leave
+                    // the token replayable.
+                    CancellationToken.None);
             }
 
             logger.BackChannelLogoutCompleted(terminatedCount);
@@ -235,17 +280,27 @@ internal sealed class OidcBackChannelLogoutMiddleware(
         catch (SecurityTokenValidationException ex)
         {
             logger.LogoutTokenValidationFailed(ex.Message);
-            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, ex.Message);
+            activity.RecordError(ex, context.RequestServices);
             context.Response.StatusCode = 400;
             await context.Response.WriteAsJsonAsync(new { error = "Invalid logout_token" }, context.RequestAborted);
+        }
+        catch (Exception ex) when (ex is LogoutUnavailableException or SessionTerminationFailedException)
+        {
+            // The token may be perfectly valid; we could not act on it right now. Its jti was not
+            // recorded, so the IdP can deliver the same token again.
+            logger.BackChannelLogoutError(ex);
+            activity.RecordError(ex, includeMessage: false);
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
         }
         catch (Exception ex)
         {
             logger.BackChannelLogoutError(ex);
-            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, ex.Message);
+            activity.RecordError(ex, context.RequestServices);
             context.Response.StatusCode = 500;
         }
     }
+
+    private sealed class LogoutUnavailableException : Exception;
 
     private async Task<JsonWebToken?> ValidateLogoutTokenAsync(
         string logoutToken,
@@ -272,12 +327,14 @@ internal sealed class OidcBackChannelLogoutMiddleware(
         {
             case JwtValidationFailureReason.None:
                 break;
+            // Neither says anything about the token. Answering 400 would tell the IdP its logout
+            // was rejected for good; 503 lets it retry once metadata is reachable again.
             case JwtValidationFailureReason.AuthorityNotConfigured:
                 logger.AuthorityNotConfigured();
-                return null;
+                throw new LogoutUnavailableException();
             case JwtValidationFailureReason.DiscoveryFailed:
                 logger.DiscoveryFailed(config.Authority);
-                return null;
+                throw new LogoutUnavailableException();
             case JwtValidationFailureReason.NotJwt:
                 logger.LogoutTokenNotJwt();
                 return null;
@@ -288,16 +345,19 @@ internal sealed class OidcBackChannelLogoutMiddleware(
 
         var jwtToken = result.Token!;
 
-        // OIDC back-channel logout spec §2.4: JWT header `typ` MUST be `logout+jwt`.
-        // This is the primary defense against an attacker presenting a signed
-        // id_token or access_token from the same issuer/audience as a "logout"
-        // (those tokens already pass signature, issuer, and audience checks).
+        // OIDC back-channel logout spec §2.4 recommends explicit typing: JWT header `typ` of
+        // `logout+jwt`. Porta requires it by default, because it is the primary defense against
+        // an attacker presenting a signed id_token or access_token from the same issuer/audience
+        // as a "logout" (those tokens already pass signature, issuer, and audience checks).
         // The `events` claim check below is defense-in-depth; without `typ`
         // enforcement, any signed JWT whose `events` is forgeable would qualify.
+        // The value is a media type (RFC 7515 §4.1.9): compared case-insensitively, and the
+        // `application/` prefix may be written out.
         if (options.RequireLogoutTypHeader)
         {
             var typ = jwtToken.Typ;
-            if (!string.Equals(typ, "logout+jwt", StringComparison.Ordinal))
+            if (!string.Equals(typ, "logout+jwt", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(typ, "application/logout+jwt", StringComparison.OrdinalIgnoreCase))
             {
                 logger.LogoutTokenInvalidTyp(string.IsNullOrEmpty(typ) ? "(missing)" : typ);
                 return null;
@@ -313,6 +373,15 @@ internal sealed class OidcBackChannelLogoutMiddleware(
             return null;
         }
 
+        // §2.4: `iat` is REQUIRED. One that lies ahead of the clock (beyond the skew) is not a
+        // token this IdP has issued yet.
+        var issuedAt = jwtToken.IssuedAt;
+        if (issuedAt == DateTime.MinValue || issuedAt > _timeProvider.GetUtcNow().UtcDateTime + options.ClockSkew)
+        {
+            logger.LogoutTokenInvalidIssuedAt();
+            return null;
+        }
+
         var eventsClaim = jwtToken.Claims.FirstOrDefault(c => c.Type == "events")?.Value;
         if (string.IsNullOrEmpty(eventsClaim))
         {
@@ -323,7 +392,8 @@ internal sealed class OidcBackChannelLogoutMiddleware(
         try
         {
             var eventsJson = JsonDocument.Parse(eventsClaim);
-            if (!eventsJson.RootElement.TryGetProperty(BackChannelLogoutEventType, out _))
+            if (eventsJson.RootElement.ValueKind != JsonValueKind.Object
+                || !eventsJson.RootElement.TryGetProperty(BackChannelLogoutEventType, out _))
             {
                 logger.LogoutTokenInvalidEventType(eventsClaim);
                 return null;
@@ -522,4 +592,11 @@ internal static partial class OidcBackChannelLogoutMiddlewareLogging
     public static partial void LogoutTokenInvalidTyp(
         this ILogger logger,
         string typ);
+
+    [LoggerMessage(
+        EventId = 9723,
+        Level = LogLevel.Warning,
+        Message = "logout_token rejected: 'iat' claim is missing or lies in the future")]
+    public static partial void LogoutTokenInvalidIssuedAt(
+        this ILogger logger);
 }

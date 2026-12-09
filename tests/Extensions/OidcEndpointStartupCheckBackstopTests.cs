@@ -87,7 +87,7 @@ public class OidcEndpointStartupCheckBackstopTests
         services.AddLogging();
         services.AddRouting(); // EndpointDataSource, needed by the UseAuthorization() branch
         services.AddDataProtection();
-        services.AddOidcEndpoints();
+        services.AddPortaOidcEndpoints();
         configure?.Invoke(services);
         return services.BuildServiceProvider();
     }

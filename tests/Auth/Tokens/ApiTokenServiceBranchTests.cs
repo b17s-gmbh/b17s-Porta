@@ -77,16 +77,15 @@ public sealed class ApiTokenServiceBranchTests
         var apiConfig = CreateApiConfig();
         var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
 
-        var cached = new TokenExchangeResponse
+        var cached = new CachedApiToken
         {
             AccessToken = "cached-access",
             RefreshToken = "cached-refresh",
-            ExpiresIn = 3600,
-            IssuedAt = clock.GetUtcNow(),
+            ExpiresAt = clock.GetUtcNow().AddHours(1),
         };
-        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, TokenExchangeResponse>
+        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, CachedApiToken>
         {
-            [apiConfig.ApiPath] = cached,
+            [K(apiConfig.ApiPath)] = cached,
         });
 
         var exchange = new RecordingExchangeService(TokenExchangeResult.Failure("exchange must not be called"));
@@ -138,13 +137,13 @@ public sealed class ApiTokenServiceBranchTests
         Assert.Equal(1, exchange.CallCount);
         Assert.Equal(0, refresh.CallCount);
 
-        // Result must have been cached, with IssuedAt stamped at the current TimeProvider value
+        // Result must have been cached, with its expiry counted from the current TimeProvider value
         // so subsequent calls hit the cache.
-        var cache = await storage.GetObjectAsync<Dictionary<string, TokenExchangeResponse>>(httpContext, CacheKey);
+        var cache = await storage.GetObjectAsync<Dictionary<string, CachedApiToken>>(httpContext, CacheKey);
         Assert.NotNull(cache);
-        Assert.True(cache!.TryGetValue(apiConfig.ApiPath, out var stored));
+        Assert.True(cache!.TryGetValue(K(apiConfig.ApiPath), out var stored));
         Assert.Equal("fresh-from-exchange", stored!.AccessToken);
-        Assert.Equal(clock.GetUtcNow(), stored.IssuedAt);
+        Assert.Equal(clock.GetUtcNow().AddSeconds(3600), stored.ExpiresAt);
     }
 
     [Fact]
@@ -158,10 +157,10 @@ public sealed class ApiTokenServiceBranchTests
         var apiConfig = CreateApiConfig("/api/orders");
         var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
 
-        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, TokenExchangeResponse>
+        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, CachedApiToken>
         {
             // Entry for a different API path that must remain untouched.
-            ["/api/billing"] = new() { AccessToken = "billing-token", ExpiresIn = 3600, IssuedAt = clock.GetUtcNow() },
+            [K("/api/billing")] = new() { AccessToken = "billing-token", ExpiresAt = clock.GetUtcNow().AddHours(1) },
         });
 
         var freshResponse = new TokenExchangeResponse { AccessToken = "orders-fresh", ExpiresIn = 3600 };
@@ -175,9 +174,9 @@ public sealed class ApiTokenServiceBranchTests
             TestContext.Current.CancellationToken);
 
         Assert.Equal("orders-fresh", result);
-        var cache = await storage.GetObjectAsync<Dictionary<string, TokenExchangeResponse>>(httpContext, CacheKey);
-        Assert.Equal("billing-token", cache!["/api/billing"].AccessToken);
-        Assert.Equal("orders-fresh", cache["/api/orders"].AccessToken);
+        var cache = await storage.GetObjectAsync<Dictionary<string, CachedApiToken>>(httpContext, CacheKey);
+        Assert.Equal("billing-token", cache![K("/api/billing")].AccessToken);
+        Assert.Equal("orders-fresh", cache[K("/api/orders")].AccessToken);
     }
 
     // -----------------------------
@@ -196,16 +195,15 @@ public sealed class ApiTokenServiceBranchTests
         var apiConfig = CreateApiConfig();
         var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
 
-        var expired = new TokenExchangeResponse
+        var expired = new CachedApiToken
         {
             AccessToken = "expired",
             RefreshToken = "", // <-- the critical field
-            ExpiresIn = 3600,
-            IssuedAt = clock.GetUtcNow().AddHours(-2),
+            ExpiresAt = clock.GetUtcNow().AddHours(-1),
         };
-        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, TokenExchangeResponse>
+        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, CachedApiToken>
         {
-            [apiConfig.ApiPath] = expired,
+            [K(apiConfig.ApiPath)] = expired,
         });
 
         var freshResponse = new TokenExchangeResponse { AccessToken = "via-exchange", ExpiresIn = 3600 };
@@ -241,17 +239,16 @@ public sealed class ApiTokenServiceBranchTests
         };
         var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
 
-        var expired = new TokenExchangeResponse
+        var expired = new CachedApiToken
         {
             AccessToken = "expired",
             RefreshToken = "stored-refresh-token",
-            ExpiresIn = 3600,
-            IssuedAt = clock.GetUtcNow().AddHours(-2),
+            ExpiresAt = clock.GetUtcNow().AddHours(-1),
         };
-        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, TokenExchangeResponse>
+        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, CachedApiToken>
         {
-            [apiConfig.ApiPath] = expired,
-            ["/api/other"] = new() { AccessToken = "other-valid", ExpiresIn = 3600, IssuedAt = clock.GetUtcNow() },
+            [ApiTokenService.EntryKey("user-token", apiConfig)] = expired,
+            [K("/api/other")] = new() { AccessToken = "other-valid", ExpiresAt = clock.GetUtcNow().AddHours(1) },
         });
 
         var freshResponse = new TokenExchangeResponse { AccessToken = "via-exchange", ExpiresIn = 3600 };
@@ -270,10 +267,10 @@ public sealed class ApiTokenServiceBranchTests
 
         // Only the failed entry was dropped (then re-populated by the exchange);
         // the other API's still-valid token survived.
-        var cache = await storage.GetObjectAsync<Dictionary<string, TokenExchangeResponse>>(httpContext, CacheKey);
+        var cache = await storage.GetObjectAsync<Dictionary<string, CachedApiToken>>(httpContext, CacheKey);
         Assert.NotNull(cache);
-        Assert.Equal("via-exchange", cache![apiConfig.ApiPath].AccessToken);
-        Assert.Equal("other-valid", cache["/api/other"].AccessToken);
+        Assert.Equal("via-exchange", cache![ApiTokenService.EntryKey("user-token", apiConfig)].AccessToken);
+        Assert.Equal("other-valid", cache[K("/api/other")].AccessToken);
     }
 
     [Fact]
@@ -288,16 +285,15 @@ public sealed class ApiTokenServiceBranchTests
         var apiConfig = CreateApiConfig();
         var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
 
-        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, TokenExchangeResponse>
+        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, CachedApiToken>
         {
-            [apiConfig.ApiPath] = new()
+            [K(apiConfig.ApiPath)] = new()
             {
                 AccessToken = "expired",
                 RefreshToken = "stored-refresh-token",
-                ExpiresIn = 3600,
-                IssuedAt = clock.GetUtcNow().AddHours(-2),
+                ExpiresAt = clock.GetUtcNow().AddHours(-1),
             },
-            ["/api/other"] = new() { AccessToken = "other-valid", ExpiresIn = 3600, IssuedAt = clock.GetUtcNow() },
+            [K("/api/other")] = new() { AccessToken = "other-valid", ExpiresAt = clock.GetUtcNow().AddHours(1) },
         });
 
         var refresh = new RecordingRefreshService(response: null); // refresh returns null
@@ -315,10 +311,10 @@ public sealed class ApiTokenServiceBranchTests
         Assert.Equal(1, exchange.CallCount);
 
         // A single API's refresh failure must not discard every other API's token.
-        var cache = await storage.GetObjectAsync<Dictionary<string, TokenExchangeResponse>>(httpContext, CacheKey);
+        var cache = await storage.GetObjectAsync<Dictionary<string, CachedApiToken>>(httpContext, CacheKey);
         Assert.NotNull(cache);
-        Assert.Equal("via-exchange-after-failed-refresh", cache![apiConfig.ApiPath].AccessToken);
-        Assert.Equal("other-valid", cache["/api/other"].AccessToken);
+        Assert.Equal("via-exchange-after-failed-refresh", cache![K(apiConfig.ApiPath)].AccessToken);
+        Assert.Equal("other-valid", cache[K("/api/other")].AccessToken);
     }
 
     [Fact]
@@ -333,14 +329,13 @@ public sealed class ApiTokenServiceBranchTests
         var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
 
         var originalRefresh = "stored-refresh-token";
-        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, TokenExchangeResponse>
+        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, CachedApiToken>
         {
-            [apiConfig.ApiPath] = new()
+            [K(apiConfig.ApiPath)] = new()
             {
                 AccessToken = "expired",
                 RefreshToken = originalRefresh,
-                ExpiresIn = 3600,
-                IssuedAt = clock.GetUtcNow().AddHours(-2),
+                ExpiresAt = clock.GetUtcNow().AddHours(-1),
             },
         });
 
@@ -360,12 +355,12 @@ public sealed class ApiTokenServiceBranchTests
 
         Assert.Equal("fresh-from-refresh", result);
 
-        var cache = await storage.GetObjectAsync<Dictionary<string, TokenExchangeResponse>>(httpContext, CacheKey);
+        var cache = await storage.GetObjectAsync<Dictionary<string, CachedApiToken>>(httpContext, CacheKey);
         Assert.NotNull(cache);
-        var stored = cache![apiConfig.ApiPath];
+        var stored = cache![K(apiConfig.ApiPath)];
         Assert.Equal("fresh-from-refresh", stored.AccessToken);
         Assert.Equal(originalRefresh, stored.RefreshToken); // preserved, not overwritten with ""
-        Assert.Equal(clock.GetUtcNow(), stored.IssuedAt);
+        Assert.Equal(clock.GetUtcNow().AddSeconds(3600), stored.ExpiresAt);
         Assert.Equal(0, exchange.CallCount);
     }
 
@@ -380,14 +375,13 @@ public sealed class ApiTokenServiceBranchTests
         var apiConfig = CreateApiConfig();
         var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
 
-        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, TokenExchangeResponse>
+        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, CachedApiToken>
         {
-            [apiConfig.ApiPath] = new()
+            [K(apiConfig.ApiPath)] = new()
             {
                 AccessToken = "expired",
                 RefreshToken = "original-refresh",
-                ExpiresIn = 3600,
-                IssuedAt = clock.GetUtcNow().AddHours(-2),
+                ExpiresAt = clock.GetUtcNow().AddHours(-1),
             },
         });
 
@@ -405,8 +399,8 @@ public sealed class ApiTokenServiceBranchTests
             TestContext.Current.CancellationToken);
 
         Assert.Equal("fresh-access", result);
-        var cache = await storage.GetObjectAsync<Dictionary<string, TokenExchangeResponse>>(httpContext, CacheKey);
-        Assert.Equal("rotated-refresh", cache![apiConfig.ApiPath].RefreshToken);
+        var cache = await storage.GetObjectAsync<Dictionary<string, CachedApiToken>>(httpContext, CacheKey);
+        Assert.Equal("rotated-refresh", cache![K(apiConfig.ApiPath)].RefreshToken);
     }
 
     // -----------------------------
@@ -431,7 +425,7 @@ public sealed class ApiTokenServiceBranchTests
             TestContext.Current.CancellationToken);
 
         Assert.Null(result);
-        var cache = await storage.GetObjectAsync<Dictionary<string, TokenExchangeResponse>>(httpContext, CacheKey);
+        var cache = await storage.GetObjectAsync<Dictionary<string, CachedApiToken>>(httpContext, CacheKey);
         Assert.Null(cache); // no SetObject call happened
     }
 
@@ -444,9 +438,9 @@ public sealed class ApiTokenServiceBranchTests
     {
         var storage = new InMemoryTokenStorage();
         var httpContext = new DefaultHttpContext();
-        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, TokenExchangeResponse>
+        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, CachedApiToken>
         {
-            ["/api/orders"] = new() { AccessToken = "x", ExpiresIn = 3600 },
+            [K("/api/orders")] = new() { AccessToken = "x", ExpiresAt = DateTimeOffset.UtcNow.AddHours(1) },
         });
 
         var sut = CreateSut(storage);
@@ -455,7 +449,7 @@ public sealed class ApiTokenServiceBranchTests
             new ApiTokenCacheOptions { CacheKey = CacheKey },
             TestContext.Current.CancellationToken);
 
-        var cache = await storage.GetObjectAsync<Dictionary<string, TokenExchangeResponse>>(httpContext, CacheKey);
+        var cache = await storage.GetObjectAsync<Dictionary<string, CachedApiToken>>(httpContext, CacheKey);
         Assert.Null(cache);
     }
 
@@ -470,15 +464,15 @@ public sealed class ApiTokenServiceBranchTests
 
         var storage = new InMemoryTokenStorage();
         var httpContext = new DefaultHttpContext();
-        await storage.SetObjectAsync(httpContext, derivedKey, new Dictionary<string, TokenExchangeResponse>
+        await storage.SetObjectAsync(httpContext, derivedKey, new Dictionary<string, CachedApiToken>
         {
-            ["/api/orders"] = new() { AccessToken = "x", ExpiresIn = 3600 },
+            [K("/api/orders")] = new() { AccessToken = "x", ExpiresAt = DateTimeOffset.UtcNow.AddHours(1) },
         });
 
         var sut = CreateSut(storage, sessionAuthConfig: sessionAuthConfig);
         await sut.InvalidateApiTokensAsync(httpContext, TestContext.Current.CancellationToken);
 
-        var cache = await storage.GetObjectAsync<Dictionary<string, TokenExchangeResponse>>(httpContext, derivedKey);
+        var cache = await storage.GetObjectAsync<Dictionary<string, CachedApiToken>>(httpContext, derivedKey);
         Assert.Null(cache);
     }
 
@@ -504,9 +498,9 @@ public sealed class ApiTokenServiceBranchTests
             httpContext, apiConfig, "user-token", TestContext.Current.CancellationToken);
 
         Assert.Equal("via-default-overload", result);
-        var cache = await storage.GetObjectAsync<Dictionary<string, TokenExchangeResponse>>(httpContext, derivedKey);
+        var cache = await storage.GetObjectAsync<Dictionary<string, CachedApiToken>>(httpContext, derivedKey);
         Assert.NotNull(cache);
-        Assert.Equal("via-default-overload", cache![apiConfig.ApiPath].AccessToken);
+        Assert.Equal("via-default-overload", cache![K(apiConfig.ApiPath)].AccessToken);
     }
 
     // ===========================================================================
@@ -530,11 +524,160 @@ public sealed class ApiTokenServiceBranchTests
             timeProvider);
     }
 
+    [Fact]
+    public async Task GetApiTokenAsync_EntryExchangedFromAnotherSubjectToken_IsNotServed_AndIsDropped()
+    {
+        // The cache lives in the ASP.NET session, whose cookie survives logout. A second user
+        // signing in on the same browser arrives with a different access token and must never
+        // receive the token exchanged for the first.
+        var storage = new InMemoryTokenStorage();
+        var httpContext = new DefaultHttpContext();
+        var apiConfig = CreateApiConfig();
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+
+        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, CachedApiToken>
+        {
+            [K(apiConfig.ApiPath, "first-users-token")] = new()
+            {
+                AccessToken = "exchanged-for-first-user", ExpiresAt = clock.GetUtcNow().AddHours(1),
+            },
+        });
+
+        var exchange = new RecordingExchangeService(TokenExchangeResult.Success(
+            new TokenExchangeResponse { AccessToken = "exchanged-for-second-user", ExpiresIn = 3600 }));
+        var sut = CreateSut(storage, exchangeService: exchange, refreshService: new RecordingRefreshService(response: null), timeProvider: clock);
+
+        var result = await sut.GetApiTokenAsync(
+            httpContext, apiConfig, "second-users-token",
+            new ApiTokenCacheOptions { CacheKey = CacheKey },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal("exchanged-for-second-user", result);
+        Assert.Equal(1, exchange.CallCount);
+
+        var cache = await storage.GetObjectAsync<Dictionary<string, CachedApiToken>>(httpContext, CacheKey);
+        Assert.Equal([K(apiConfig.ApiPath, "second-users-token")], cache!.Keys);
+    }
+
+    [Fact]
+    public void CachedApiToken_Expiry_SurvivesTheSessionRoundTrip()
+    {
+        // The session serializes the cache with System.Text.Json. 0.6 cached the token response
+        // itself, whose IssuedAt is [JsonIgnore]: every read re-stamped it to "now", so a cached
+        // token never looked expired and was forwarded long after the STS had retired it.
+        var expiresAt = new DateTimeOffset(2026, 1, 1, 12, 5, 0, TimeSpan.Zero);
+        var stored = new CachedApiToken { AccessToken = "t", RefreshToken = "r", ExpiresAt = expiresAt };
+
+        var roundTripped = System.Text.Json.JsonSerializer.Deserialize<CachedApiToken>(
+            System.Text.Json.JsonSerializer.Serialize(stored))!;
+
+        Assert.Equal(expiresAt, roundTripped.ExpiresAt);
+        Assert.True(roundTripped.IsExpiredWithSkew(TimeSpan.FromSeconds(60), new FakeTimeProvider(expiresAt.AddSeconds(-59))));
+        Assert.False(roundTripped.IsExpiredWithSkew(TimeSpan.FromSeconds(60), new FakeTimeProvider(expiresAt.AddSeconds(-61))));
+    }
+
+    [Fact]
+    public void TokenExchangeResponse_FromTokenEndpoint_CannotSetIssuedAt()
+    {
+        // The type is read straight off token-endpoint responses (exchange, refresh, client
+        // credentials). A name under which IssuedAt was also persisted would be one an IdP
+        // response - or whatever answers in its place - could set, and with it the token's age.
+        var before = DateTimeOffset.UtcNow;
+
+        var response = System.Text.Json.JsonSerializer.Deserialize<TokenExchangeResponse>(
+            """{"access_token":"t","expires_in":300,"porta_issued_at":"2100-01-01T00:00:00+00:00","IssuedAt":"2100-01-01T00:00:00+00:00"}""")!;
+
+        Assert.InRange(response.IssuedAt, before, DateTimeOffset.UtcNow);
+        var serialized = System.Text.Json.JsonSerializer.Serialize(response);
+        Assert.DoesNotContain("issued_at", serialized, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("IssuedAt", serialized, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task GetApiTokenAsync_CachedEntry_ExpiryIsCountedFromThisHost_NotFromTheResponse()
+    {
+        var storage = new InMemoryTokenStorage();
+        var httpContext = new DefaultHttpContext();
+        var apiConfig = CreateApiConfig();
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+
+        var fromIdp = System.Text.Json.JsonSerializer.Deserialize<TokenExchangeResponse>(
+            """{"access_token":"exchanged","expires_in":120,"porta_issued_at":"2100-01-01T00:00:00+00:00","expires_at":"2100-01-01T00:00:00+00:00"}""")!;
+        var sut = CreateSut(storage, exchangeService: new RecordingExchangeService(TokenExchangeResult.Success(fromIdp)), timeProvider: clock);
+
+        await sut.GetApiTokenAsync(httpContext, apiConfig, "user-token", new ApiTokenCacheOptions { CacheKey = CacheKey }, TestContext.Current.CancellationToken);
+
+        var cache = await storage.GetObjectAsync<Dictionary<string, CachedApiToken>>(httpContext, CacheKey);
+        Assert.Equal(clock.GetUtcNow().AddSeconds(120), cache![K(apiConfig.ApiPath)].ExpiresAt);
+    }
+
+    // -----------------------------
+    // Responses without expires_in
+    // -----------------------------
+
+    [Fact]
+    public async Task GetApiTokenAsync_ExchangeWithoutExpiresIn_IsCachedForTheDefaultLifetime()
+    {
+        // expires_in is only RECOMMENDED (RFC 8693 §2.2.1). Read as zero it made the cached
+        // entry expired the moment it was written, and every backend call exchanged again.
+        var storage = new InMemoryTokenStorage();
+        var httpContext = new DefaultHttpContext();
+        var apiConfig = CreateApiConfig();
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var exchange = new RecordingExchangeService(TokenExchangeResult.Success(
+            new TokenExchangeResponse { AccessToken = "no-expiry-stated" }));
+        var sut = CreateSut(storage, exchangeService: exchange, timeProvider: clock);
+        var cacheOptions = new ApiTokenCacheOptions { CacheKey = CacheKey };
+
+        var first = await sut.GetApiTokenAsync(httpContext, apiConfig, "user-token", cacheOptions, TestContext.Current.CancellationToken);
+        var second = await sut.GetApiTokenAsync(httpContext, apiConfig, "user-token", cacheOptions, TestContext.Current.CancellationToken);
+
+        Assert.Equal("no-expiry-stated", first);
+        Assert.Equal("no-expiry-stated", second);
+        Assert.Equal(1, exchange.CallCount);
+        var cache = await storage.GetObjectAsync<Dictionary<string, CachedApiToken>>(httpContext, CacheKey);
+        Assert.Equal(clock.GetUtcNow().AddSeconds(TokenExpiry.DefaultLifetimeSeconds), cache![K(apiConfig.ApiPath)].ExpiresAt);
+    }
+
+    [Fact]
+    public async Task GetApiTokenAsync_RefreshWithoutExpiresIn_IsCachedForTheDefaultLifetime()
+    {
+        var storage = new InMemoryTokenStorage();
+        var httpContext = new DefaultHttpContext();
+        var apiConfig = CreateApiConfig();
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        await storage.SetObjectAsync(httpContext, CacheKey, new Dictionary<string, CachedApiToken>
+        {
+            [K(apiConfig.ApiPath)] = new()
+            {
+                AccessToken = "expired",
+                RefreshToken = "stored-refresh-token",
+                ExpiresAt = clock.GetUtcNow().AddHours(-1),
+            },
+        });
+        var refresh = new RecordingRefreshService(new TokenExchangeResponse { AccessToken = "refreshed-no-expiry" });
+        var exchange = new RecordingExchangeService(TokenExchangeResult.Failure("exchange must not be called"));
+        var sut = CreateSut(storage, exchangeService: exchange, refreshService: refresh, timeProvider: clock);
+        var cacheOptions = new ApiTokenCacheOptions { CacheKey = CacheKey };
+
+        await sut.GetApiTokenAsync(httpContext, apiConfig, "user-token", cacheOptions, TestContext.Current.CancellationToken);
+        var second = await sut.GetApiTokenAsync(httpContext, apiConfig, "user-token", cacheOptions, TestContext.Current.CancellationToken);
+
+        Assert.Equal("refreshed-no-expiry", second);
+        Assert.Equal(1, refresh.CallCount);
+        Assert.Equal(0, exchange.CallCount);
+    }
+
+    // Cache entries are keyed by the subject token they were exchanged from plus the API path.
+    private static string K(string apiPath, string accessToken = "user-token")
+        => ApiTokenService.EntryKey(accessToken, CreateApiConfig(apiPath));
+
     private static ApiConfiguration CreateApiConfig(string apiPath = "/api/orders") => new()
     {
         ApiPath = apiPath,
         ApiScopes = "orders.read",
-        ApiAudience = "orders-api",
+        // One audience per path, so tests that seed entries for several APIs get distinct keys.
+        ApiAudience = "api:" + apiPath,
         ClientId = "orders-client",
         ClientSecret = "orders-secret",
         TokenEndpoint = "https://idp.test/connect/token",

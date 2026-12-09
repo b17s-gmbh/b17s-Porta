@@ -104,10 +104,12 @@ public static class RawForwardExtensions
     /// // Registration
     /// builder.Services.AddScoped&lt;SecureFileTransformer&gt;();
     ///
-    /// // Endpoint
+    /// // Endpoint. X-Tenant-Id is the BFF's to set: StripClientHeaders keeps the client's own
+    /// // copy from reaching the backend when the user has no tenant claim.
     /// app.MapRawForward&lt;SecureFileTransformer&gt;()
     ///     .FromGet("/api/secure-files/{id}")
     ///     .ToGet("https://files.internal/files/{id}")
+    ///     .StripClientHeaders(["X-Tenant-Id"])
     ///     .Build();
     /// </code>
     /// </example>
@@ -121,7 +123,13 @@ public static class RawForwardExtensions
     /// <typeparam name="TTransformer">The raw transformer type implementing <see cref="IRawTransformer"/> to register as a scoped service.</typeparam>
     /// <param name="services">The service collection.</param>
     /// <returns>The service collection for chaining.</returns>
-    public static IServiceCollection AddRawForwardTransformer<TTransformer>(this IServiceCollection services)
+    public static IServiceCollection AddPortaRawForwardTransformer<TTransformer>(this IServiceCollection services)
         where TTransformer : class, IRawTransformer
         => services.AddScoped<TTransformer>();
+
+    /// <inheritdoc cref="AddPortaRawForwardTransformer{TTransformer}"/>
+    [Obsolete("Use AddPortaRawForwardTransformer instead. This alias will be removed in 1.0.")]
+    public static IServiceCollection AddRawForwardTransformer<TTransformer>(this IServiceCollection services)
+        where TTransformer : class, IRawTransformer
+        => services.AddPortaRawForwardTransformer<TTransformer>();
 }

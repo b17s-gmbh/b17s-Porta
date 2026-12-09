@@ -43,20 +43,20 @@ public sealed class PortaTelemetryMiddlewareTests
 
         response.EnsureSuccessStatusCode();
 
-        var durations = harness.Drain("bff.request.duration");
+        var durations = harness.Drain("porta.request.duration");
         var duration = Assert.Single(durations);
         Assert.Equal("POST", duration.Tags["method"]);
         Assert.Equal("/echo/{id}", duration.Tags["route"]);
         Assert.Equal(200, Convert.ToInt32(duration.Tags["status_code"]));
 
-        var reqSize = Assert.Single(harness.Drain("bff.request.size"));
+        var reqSize = Assert.Single(harness.Drain("porta.request.size"));
         Assert.Equal("request-body".Length, Convert.ToInt32(reqSize.Value));
 
-        var respSize = Assert.Single(harness.Drain("bff.response.size"));
+        var respSize = Assert.Single(harness.Drain("porta.response.size"));
         Assert.Equal("response-body".Length, Convert.ToInt32(respSize.Value));
 
         // Incremented on entry, decremented in finally - nets back to zero once the request completes.
-        Assert.Equal(0, harness.Net("bff.requests.active"));
+        Assert.Equal(0, harness.Net("porta.requests.active"));
 
         var span = Assert.Single(stopped, s => (string?)s.GetTagItem(PortaActivitySource.Tags.Component) == "request");
         Assert.Equal(PortaActivitySource.Activities.PortaRequest, span.OperationName);
@@ -88,10 +88,10 @@ public sealed class PortaTelemetryMiddlewareTests
         };
         await client.SendAsync(request, TestContext.Current.CancellationToken);
 
-        var duration = Assert.Single(harness.Drain("bff.request.duration"));
+        var duration = Assert.Single(harness.Drain("porta.request.duration"));
         Assert.Equal("_OTHER", duration.Tags["method"]);
 
-        var reqSize = Assert.Single(harness.Drain("bff.request.size"));
+        var reqSize = Assert.Single(harness.Drain("porta.request.size"));
         Assert.Equal("_OTHER", reqSize.Tags["method"]);
 
         var span = Assert.Single(stopped, s => (string?)s.GetTagItem(PortaActivitySource.Tags.Component) == "request");
@@ -111,8 +111,30 @@ public sealed class PortaTelemetryMiddlewareTests
             TestContext.Current.CancellationToken);
 
         response.EnsureSuccessStatusCode();
-        Assert.Empty(harness.Drain("bff.request.duration"));
-        Assert.Equal(0, harness.Net("bff.requests.active"));
+        Assert.Empty(harness.Drain("porta.request.duration"));
+        Assert.Equal(0, harness.Net("porta.requests.active"));
+    }
+
+    [Fact]
+    public async Task ResponseWrittenToBodyWriterWithoutFlush_StillReachesTheClient()
+    {
+        // Replacing Response.Body puts a new pipe writer in front of the real one. An endpoint
+        // that writes with GetSpan/Advance and returns without flushing leaves its bytes in that
+        // writer; restoring the body afterwards must not drop them.
+        using var harness = RecordingMetricsHarness.Create();
+        using var host = await CreateHostAsync(harness.Metrics, enableTelemetry: true);
+        var client = host.GetTestServer().CreateClient();
+
+        var response = await client.PostAsync(
+            "/unflushed",
+            new StringContent("x", Encoding.UTF8),
+            TestContext.Current.CancellationToken);
+
+        response.EnsureSuccessStatusCode();
+        Assert.Equal("unflushed-body", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+
+        var respSize = Assert.Single(harness.Drain("porta.response.size"));
+        Assert.Equal("unflushed-body".Length, Convert.ToInt32(respSize.Value));
     }
 
     private static Task<IHost> CreateHostAsync(PortaMetrics metrics, bool enableTelemetry)
@@ -131,10 +153,20 @@ public sealed class PortaTelemetryMiddlewareTests
                 app.UsePortaTelemetry();
                 app.UseRouting();
                 app.UseEndpoints(endpoints =>
+                {
                     endpoints.MapPost("/echo/{id}", async context =>
                     {
                         await context.Response.WriteAsync("response-body", context.RequestAborted);
-                    }));
+                    });
+                    endpoints.MapPost("/unflushed", context =>
+                    {
+                        var bytes = Encoding.UTF8.GetBytes("unflushed-body");
+                        var writer = context.Response.BodyWriter;
+                        bytes.CopyTo(writer.GetSpan(bytes.Length));
+                        writer.Advance(bytes.Length);
+                        return Task.CompletedTask;
+                    });
+                });
             });
         });
 

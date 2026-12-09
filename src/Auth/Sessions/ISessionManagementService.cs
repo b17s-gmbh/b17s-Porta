@@ -52,21 +52,22 @@ public interface ISessionManagementService
     /// terminating an already-terminated, expired, or never-existing id is not an error.
     /// </summary>
     /// <param name="sessionId">The session identifier</param>
-    /// <param name="revokeTokens">Whether to revoke tokens at IdP (best effort)</param>
-    /// <param name="cancellationToken">Token to abort the operation when the caller disconnects.</param>
-    /// <param name="reason">Low-cardinality cause recorded on the <c>bff.session.invalidated</c> metric's <c>reason</c> tag (e.g. <c>logout</c>, <c>backchannel</c>, <c>admin</c>).</param>
-    /// <returns>True when the teardown pass completed - including for ids with no live session; false on invalid input or when teardown failed.</returns>
-    Task<bool> TerminateSessionAsync(string sessionId, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified");
+    /// <param name="revokeTokens">Whether to revoke the refresh token at the IdP. A failed revocation does not fail the termination; the result reports it.</param>
+    /// <param name="cancellationToken">Aborts the lookup that precedes the teardown. Once the teardown has started it runs to completion, token revocation included: a session must not be left half terminated because the caller went away.</param>
+    /// <param name="reason">Low-cardinality cause recorded on the <c>porta.session.invalidated</c> metric's <c>reason</c> tag (e.g. <c>logout</c>, <c>backchannel</c>, <c>admin</c>).</param>
+    /// <returns>Whether the local teardown completed, and what became of the refresh token at the IdP.</returns>
+    Task<SessionTerminationResult> TerminateSessionAsync(string sessionId, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified");
 
     /// <summary>
     /// Terminates all sessions for a user by email address
     /// </summary>
     /// <param name="email">The user's email address</param>
-    /// <param name="revokeTokens">Whether to revoke tokens at IdP (best effort)</param>
-    /// <param name="cancellationToken">Token to abort the operation when the caller disconnects.</param>
-    /// <param name="reason">Low-cardinality cause recorded on the <c>bff.session.invalidated</c> metric's <c>reason</c> tag (e.g. <c>admin</c>).</param>
-    /// <returns>Number of sessions terminated</returns>
-    Task<int> TerminateSessionsByEmailAsync(string email, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified");
+    /// <param name="revokeTokens">Whether to revoke the refresh token at the IdP. A failed revocation does not fail the termination; the result reports it.</param>
+    /// <param name="cancellationToken">Aborts the lookup that precedes the teardown. Once the teardown has started it runs to completion, token revocation included: a session must not be left half terminated because the caller went away.</param>
+    /// <param name="reason">Low-cardinality cause recorded on the <c>porta.session.invalidated</c> metric's <c>reason</c> tag (e.g. <c>admin</c>).</param>
+    /// <returns>Number of sessions terminated, how many of them kept a valid refresh token at the IdP although revocation was requested, and how many had theirs revoked.</returns>
+    /// <exception cref="SessionTerminationFailedException">The sessions could not be looked up, or at least one could not be terminated.</exception>
+    Task<SessionsTerminationResult> TerminateSessionsByEmailAsync(string email, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified");
 
     /// <summary>
     /// Terminates all sessions for a user by subject identifier (the OIDC <c>sub</c> claim).
@@ -75,11 +76,12 @@ public interface ISessionManagementService
     /// (typically a UUID) and must NOT be looked up via the email index.
     /// </summary>
     /// <param name="subject">The user's <c>sub</c> claim value as issued by the IdP</param>
-    /// <param name="revokeTokens">Whether to revoke tokens at IdP (best effort)</param>
-    /// <param name="cancellationToken">Token to abort the operation when the caller disconnects.</param>
-    /// <param name="reason">Low-cardinality cause recorded on the <c>bff.session.invalidated</c> metric's <c>reason</c> tag (e.g. <c>backchannel</c>).</param>
-    /// <returns>Number of sessions terminated</returns>
-    Task<int> TerminateSessionsBySubjectAsync(string subject, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified");
+    /// <param name="revokeTokens">Whether to revoke the refresh token at the IdP. A failed revocation does not fail the termination; the result reports it.</param>
+    /// <param name="cancellationToken">Aborts the lookup that precedes the teardown. Once the teardown has started it runs to completion, token revocation included: a session must not be left half terminated because the caller went away.</param>
+    /// <param name="reason">Low-cardinality cause recorded on the <c>porta.session.invalidated</c> metric's <c>reason</c> tag (e.g. <c>backchannel</c>).</param>
+    /// <returns>Number of sessions terminated, how many of them kept a valid refresh token at the IdP although revocation was requested, and how many had theirs revoked.</returns>
+    /// <exception cref="SessionTerminationFailedException">The sessions could not be looked up, or at least one could not be terminated.</exception>
+    Task<SessionsTerminationResult> TerminateSessionsBySubjectAsync(string subject, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified");
 
     /// <summary>
     /// Updates the last activity time for a session.

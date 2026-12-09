@@ -227,11 +227,14 @@ What `WithCache(...)` does and the rules it enforces:
   any leg whose method is not `GET` or `HEAD`.
 - **Never caches failures.** Only successful responses are stored. A `4xx`/`5xx`, a timeout, a thrown
   error, or a cancellation is returned to the caller uncached, so a transient failure can't poison the
-  entry. A legitimate `200` with a null/empty body *is* a cacheable result.
+  entry. A legitimate `200` with a null/empty body *is* a cacheable result. For a
+  [GraphQL leg](#graphql-query-legs-withgraphql--withgraphqlcache) a failure includes a response
+  whose `errors` array is non-empty — GraphQL servers answer those with HTTP `200`, and they are
+  never stored either.
 - **TTL is the staleness bound.** A cached entitlement or permission can outlive a logout or a
   permission change for up to the TTL. Keep user-varying TTLs short — the same trade-off called out in
   [Caching and authentication](#caching-and-authentication).
-- **Telemetry.** The per-leg `bff.backend` span is tagged `cache.enabled` and `cache.hit` so a
+- **Telemetry.** The per-leg `porta.backend` span is tagged `cache.enabled` and `cache.hit` so a
   served-from-cache leg is distinguishable from a backend round-trip. For ad-hoc debugging, set
   `PortaCore.VerboseCacheTelemetry = true` to additionally tag the span with `cache.key.hash` (the
   leg's hashed cache key). It's off by default because that key varies per route/body/user and would
@@ -271,18 +274,46 @@ app.MapPost("/internal/invalidate/weather",
 As with output caching, eviction is cluster-wide only when a distributed L2 (Redis) is registered;
 with L1 only, `RemoveByTagAsync` clears the local replica.
 
-### GraphQL query legs: `WithGraphQLCache(...)`
+### GraphQL query legs: `WithGraphQL(...)` + `WithGraphQLCache(...)`
 
-`WithCache(...)` is GET/HEAD-only, so a GraphQL-over-`POST` leg can't use it. Cache a GraphQL **query**
-leg with `WithGraphQLCache(...)` instead — same rules and same key (the request body, i.e. the query +
-variables, is part of the key, so different queries are different entries), but it opts the `POST` leg
-into caching:
+Declare a GraphQL leg with `WithGraphQL(query, dataPath, variables, operationName)`. The leg is sent
+as a GraphQL `POST` and its response is handled like
+[`CallGraphQLAsync`](graphql.md): the value at `dataPath` inside the response's `data` object is
+deserialized into the leg's type, and a response with a non-empty `errors` array is a **failed** leg
+(`results.Failed("Catalog")`), even though it arrives with HTTP `200`.
+
+`WithCache(...)` is GET/HEAD-only, so a GraphQL leg can't use it. Cache a GraphQL **query** leg with
+`WithGraphQLCache(...)` instead — same rules as `WithCache(...)`, and the key includes the query, the
+variables, the operation name and the data path, so different queries are different entries:
 
 ```csharp
+private const string ProductQuery = """
+    query GetProduct($id: ID!) { product(id: $id) { id name price } }
+    """;
+
 builder.Backend<Product>("Catalog")
-    .WithBody(ctx => GraphQLExtensions.CreateRequest(ProductsQuery))
+    .WithGraphQL(ProductQuery, dataPath: "product",          // extracts data.product
+        variables: ctx => new { id = ctx.RouteValues["id"] })
     .WithGraphQLCache(TimeSpan.FromMinutes(5), tags: ["catalog"]);
 ```
+
+```csharp
+app.MapTransformer<ProductPageTransformer, ProductPage>()
+    .FromGet("/api/products/{id}")
+    .ToBackends(b => b.ToPost("Catalog", "https://graphql.internal/catalog"))
+    .Build();
+```
+
+What is cached is the extracted `Product`, not the response envelope. A transient resolver failure
+(`200 {"data":null,"errors":[...]}`) or a partial response (`data` *and* `errors`) is not stored; the
+next request calls the backend again.
+
+A `WithGraphQL(...)` leg cannot use `WithCache(...)`, which fails at startup, and it builds the
+request body itself, so combining it with `WithBody(...)` throws when the transformer is configured.
+
+`WithGraphQLCache(...)` requires a `WithGraphQL(...)` leg. On a leg that posts its query through
+`WithBody(...)` the endpoint fails at startup: such a leg is a plain HTTP call, and a GraphQL error
+response (HTTP `200`) would be cached as a success.
 
 > **Only cache query operations.** A GraphQL `mutation` also rides `POST`, and Porta can't tell a query
 > from a mutation by verb — caching a mutation leg would cache a write. The same fail-closed per-user

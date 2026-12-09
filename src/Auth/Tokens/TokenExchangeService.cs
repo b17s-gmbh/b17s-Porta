@@ -105,7 +105,8 @@ internal sealed class TokenExchangeService(
             logger.DeserializingTokenExchangeResponse(apiConfig.ApiPath);
             var response = await httpResponse.Content.ReadFromJsonAsync<TokenExchangeResponse>(cancellationToken);
 
-            if (response == null)
+            // Also a 200 that carries no token (see TokenRefreshService).
+            if (response == null || string.IsNullOrEmpty(response.AccessToken))
             {
                 logger.TokenExchangeResponseNull(apiConfig.ApiPath, tokenEndpoint);
                 return TokenExchangeResult.Failure($"Error exchanging token at {tokenEndpoint}");

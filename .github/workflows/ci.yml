@@ -5,18 +5,25 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Builds and tests only: nothing here needs to write to the repository.
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v5
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
         with:
-          dotnet-version: '10.0.x'
+          # Both SDKs: library and tests are built for net10.0 and net11.0.
+          dotnet-version: |
+            10.0.x
+            11.0.x
 
       - name: Restore
         run: dotnet restore b17s.Porta.slnx
@@ -39,7 +46,21 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-results
           path: '**/TestResults/*.trx'
+
+      # The demo is a separate solution that consumes the library through a project
+      # reference; compile it so an API change that breaks it is caught here. Build only:
+      # the E2E tests need Docker and browsers and are not run. Aspire is NuGet-based
+      # (no workload), and the demo targets net10.0, which the SDKs above cover.
+      - name: Restore demo
+        run: dotnet restore demo/b17s.Porta.Demo.slnx
+
+      - name: Build demo
+        run: >-
+          dotnet build demo/b17s.Porta.Demo.slnx
+          --configuration Release
+          --no-restore
+          -p:ContinuousIntegrationBuild=true

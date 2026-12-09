@@ -44,15 +44,43 @@ internal static class RedirectUriValidation
             return false;
         }
 
+        if (ContainsUnsafeCharacter(uri))
+        {
+            return false;
+        }
+
         // Defense-in-depth: a percent-encoded separator in the leading position
         // (`/%2F…`, `/%5C…`) decodes to a protocol-relative external origin
         // (`//host` / `/\host`) once unescaped downstream. No concrete browser
         // bypass is known at origin resolution, but normalize once and re-check
         // so the guarantee does not depend on who decodes the value. (Pathological
         // double-encoding `/%252F…` is out of scope — it requires two decode passes.)
-        var decoded = Uri.UnescapeDataString(uri);
-        return !decoded.StartsWith("//", StringComparison.Ordinal)
-            && !decoded.StartsWith("/\\", StringComparison.Ordinal);
+        // Only the path: it is all that can lead to another origin, and an encoded
+        // backslash or line break in a query value (`?q=C%3A%5Cdocs`) is ordinary data.
+        var pathEnd = uri.AsSpan().IndexOfAny('?', '#');
+        var decodedPath = Uri.UnescapeDataString(pathEnd < 0 ? uri : uri[..pathEnd]);
+        return !decodedPath.StartsWith("//", StringComparison.Ordinal)
+            && !decodedPath.StartsWith("/\\", StringComparison.Ordinal)
+            && !ContainsUnsafeCharacter(decodedPath);
+    }
+
+    // Browsers strip TAB/CR/LF from a URL before parsing it and treat a backslash as a slash,
+    // so "/<TAB>/host" and "/a/..\\/host"-style values can resolve to another origin although
+    // they do not start with "//". No legitimate local path needs either. Absolute targets are
+    // checked as well: the raw value - not what Uri made of it - is what the browser is sent to,
+    // and where Uri and the browser read such a character differently, the host that passed the
+    // allow-list need not be the host the browser goes to.
+    public static bool ContainsUnsafeCharacter(string value)
+    {
+        foreach (var ch in value)
+        {
+            if (ch < 0x20 || ch == 0x7F || ch == '\\')
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public static bool IsLocalhost(string host)
@@ -189,7 +217,7 @@ internal static class RedirectUriValidation
         if (!Uri.TryCreate(uri, UriKind.Absolute, out var parsed))
             return $"'{uri}' is not a valid absolute URI or safe relative path (must start with '/')";
 
-        if (parsed.Scheme != "https" && !(allowLocalhost && IsLocalhost(parsed.Host)))
+        if (parsed.Scheme != Uri.UriSchemeHttps && !(allowLocalhost && IsLocalhost(parsed.Host) && parsed.Scheme == Uri.UriSchemeHttp))
             return $"absolute URI '{uri}' must use https (or be localhost when AllowLocalhost=true)";
 
         if (allowLocalhost && IsLocalhost(parsed.Host))

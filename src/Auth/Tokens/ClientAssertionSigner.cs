@@ -12,7 +12,7 @@ namespace b17s.Porta.Auth.Tokens;
 /// <see cref="PrivateKeyJwtOptions"/>. Immutable once loaded; consumers hold instances in a
 /// <see cref="ClientAssertionSignerCache"/> so key material is parsed once, not per request.
 /// </summary>
-internal sealed class ClientAssertionSigner
+internal sealed class ClientAssertionSigner : IDisposable
 {
     /// <summary><c>client_assertion_type</c> value for a JWT client assertion (RFC 7523 §2.2).</summary>
     public const string ClientAssertionType = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
@@ -20,6 +20,9 @@ internal sealed class ClientAssertionSigner
     // Short-lived: a new assertion (fresh jti) is minted for every token/introspection request, so the
     // lifetime only needs to cover transit plus modest clock skew between BFF and IdP.
     private static readonly TimeSpan AssertionLifetime = TimeSpan.FromMinutes(1);
+
+    // How far iat and nbf are set back, for a BFF clock that runs ahead of the IdP's.
+    internal static readonly TimeSpan ClockSkewAllowance = TimeSpan.FromSeconds(5);
 
     private static readonly string[] RsaAlgorithms = ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512"];
 
@@ -53,6 +56,19 @@ internal sealed class ClientAssertionSigner
 
     /// <summary>True when the key material carries a certificate, so assertions include <c>x5t</c> / <c>x5t#S256</c>.</summary>
     public bool HasCertificate => _x5t is not null;
+
+    /// <summary>
+    /// Releases the private key. For a signer nothing signs with any more - one loaded only to
+    /// check the key material, say. <see cref="ClientAssertionSignerCache"/> does not dispose the
+    /// signers it replaces, because a request may still be signing with one.
+    /// </summary>
+    public void Dispose()
+    {
+        lock (_signLock)
+        {
+            _key.Dispose();
+        }
+    }
 
     /// <summary>
     /// Resolves the client id for an assertion: the Zitadel key file's client id when present
@@ -99,7 +115,13 @@ internal sealed class ClientAssertionSigner
             if (_x5tS256 is not null) w.WriteString("x5t#S256", _x5tS256);
         });
 
-        var issuedAt = now.ToUnixTimeSeconds();
+        // iat and nbf are optional (RFC 7523 §3; only iss, sub, aud and exp are required), but an
+        // IdP that receives them checks them. Stamped with this host's own "now", an assertion
+        // from a BFF whose clock runs a few seconds ahead is "not yet valid" or "issued in the
+        // future" to an IdP that tolerates little skew - and introspection and client
+        // credentials fail on every call. exp stays relative to the real now.
+        var nowSeconds = now.ToUnixTimeSeconds();
+        var issuedAt = nowSeconds - (long)ClockSkewAllowance.TotalSeconds;
         var payload = WriteJson(w =>
         {
             w.WriteString("iss", clientId);
@@ -108,7 +130,7 @@ internal sealed class ClientAssertionSigner
             w.WriteString("jti", Guid.NewGuid().ToString("N"));
             w.WriteNumber("iat", issuedAt);
             w.WriteNumber("nbf", issuedAt);
-            w.WriteNumber("exp", issuedAt + (long)AssertionLifetime.TotalSeconds);
+            w.WriteNumber("exp", nowSeconds + (long)AssertionLifetime.TotalSeconds);
         });
 
         var signingInput = $"{Base64Url.EncodeToString(header)}.{Base64Url.EncodeToString(payload)}";
@@ -209,7 +231,26 @@ internal sealed class ClientAssertionSigner
             throw new InvalidOperationException("Zitadel key file is missing \"key\".");
 
         var key = ImportPemPrivateKey(keyFile.Key, password: null);
-        return Create(key, options, keyId: options.KeyId ?? keyFile.KeyId, certificateDer: null, keyFile.ClientId);
+        return CreateOwningKey(key, options, keyId: options.KeyId ?? keyFile.KeyId, certificateDer: null, keyFile.ClientId);
+    }
+
+    /// <summary>
+    /// <see cref="Create"/>, taking ownership of <paramref name="key"/>: when no signer comes out
+    /// of it (key too small, algorithm not valid for it) the private key is disposed rather than
+    /// left to finalization.
+    /// </summary>
+    internal static ClientAssertionSigner CreateOwningKey(
+        AsymmetricAlgorithm key, PrivateKeyJwtOptions options, string? keyId, byte[]? certificateDer, string? keyFileClientId)
+    {
+        try
+        {
+            return Create(key, options, keyId, certificateDer, keyFileClientId);
+        }
+        catch
+        {
+            key.Dispose();
+            throw;
+        }
     }
 
     private static ClientAssertionSigner LoadPem(string pem, PrivateKeyJwtOptions options)
@@ -258,15 +299,7 @@ internal sealed class ClientAssertionSigner
             AsymmetricAlgorithm key = (AsymmetricAlgorithm?)certificate.GetRSAPrivateKey()
                 ?? certificate.GetECDsaPrivateKey()
                 ?? throw new InvalidOperationException("The PKCS#12 file contains no RSA or EC private key.");
-            try
-            {
-                return Create(key, options, options.KeyId, certificate.RawData, keyFileClientId: null);
-            }
-            catch
-            {
-                key.Dispose();
-                throw;
-            }
+            return CreateOwningKey(key, options, options.KeyId, certificate.RawData, keyFileClientId: null);
         }
     }
 

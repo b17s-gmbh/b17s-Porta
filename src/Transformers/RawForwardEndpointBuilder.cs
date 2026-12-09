@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 
 using b17s.Porta.Auth.Providers;
+using b17s.Porta.Auth.Tokens;
 using b17s.Porta.Configuration;
 using b17s.Porta.Extensions;
 using b17s.Porta.Telemetry;
@@ -26,6 +27,8 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
     where TTransformer : class, IRawTransformer
 {
     private RawForwardHeaderPassThrough? _headerPassThrough;
+    private bool _requestPassThroughSet;
+    private bool _responsePassThroughSet;
     private readonly IEndpointRouteBuilder _endpoints;
     private readonly IServiceProvider _services;
     private readonly PortaCoreOptions _options;
@@ -92,6 +95,7 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
         IEnumerable<string>? destinationHosts = null)
     {
         _headerPassThrough ??= new RawForwardHeaderPassThrough();
+        _requestPassThroughSet = true;
         foreach (var header in headers)
         {
             _headerPassThrough.AllowedHeaders.Add(header);
@@ -107,8 +111,31 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
     }
 
     /// <summary>
+    /// Names client request headers that are never forwarded to the backend on this endpoint,
+    /// whatever the client sends. Use it for every header the backend trusts as coming from the
+    /// BFF (a tenant id, a user id, an internal routing hint): client headers outside the
+    /// default-strip list are otherwise forwarded as they arrive, so the caller could supply
+    /// such a header whenever the transformer does not set it. A value the transformer sets in
+    /// <c>ModifyRequest</c> is still sent.
+    /// </summary>
+    /// <param name="headers">
+    /// Header names to strip. Case-insensitive. Added to <see cref="RawForwardHeaderPassThrough.StrippedClientHeaders"/> of the
+    /// global default rather than replacing it, and wins over <see cref="AllowForwardingHeaders"/>.
+    /// </param>
+    public RawForwardEndpointBuilder<TTransformer> StripClientHeaders(IEnumerable<string> headers)
+    {
+        _headerPassThrough ??= new RawForwardHeaderPassThrough();
+        foreach (var header in headers)
+        {
+            _headerPassThrough.StrippedClientHeaders.Add(header);
+        }
+        return this;
+    }
+
+    /// <summary>
     /// Opts specific sensitive backend response headers (Set-Cookie,
-    /// Strict-Transport-Security, Content-Security-Policy, Server, X-Powered-By) back
+    /// Strict-Transport-Security, Content-Security-Policy, Server, X-Powered-By,
+    /// Clear-Site-Data, Alt-Svc, Access-Control-*) back
     /// into the response path for this endpoint. By default these are stripped so a
     /// backend can't plant cookies on the BFF's domain or override BFF-owned policy
     /// headers.
@@ -118,6 +145,7 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
         IEnumerable<string> headers)
     {
         _headerPassThrough ??= new RawForwardHeaderPassThrough();
+        _responsePassThroughSet = true;
         foreach (var header in headers)
         {
             _headerPassThrough.AllowedResponseHeaders.Add(header);
@@ -129,6 +157,34 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
     /// Test-only accessor for the configured header pass-through allow-list.
     /// </summary>
     internal RawForwardHeaderPassThrough? GetConfiguredHeaderPassThroughForTesting() => _headerPassThrough;
+
+    /// <summary>
+    /// The pass-through this endpoint runs with. An endpoint-level allow-list replaces the
+    /// global default for the side it was declared for - request headers or response headers -
+    /// and leaves the other side, and the trusted proxies, as configured globally. Declaring
+    /// response headers only must not silently drop the global request-header allow-list.
+    /// The strip list is the exception: it is a deny-list, so the endpoint's names are added to
+    /// the global ones - declaring one more header must not re-open the globally stripped ones.
+    /// </summary>
+    internal RawForwardHeaderPassThrough EffectiveHeaderPassThrough()
+    {
+        var defaults = _options.DefaultRawForwardHeaderPassThrough ?? new RawForwardHeaderPassThrough();
+        if (_headerPassThrough is null)
+        {
+            return defaults;
+        }
+
+        return new RawForwardHeaderPassThrough
+        {
+            AllowedHeaders = _requestPassThroughSet ? _headerPassThrough.AllowedHeaders : defaults.AllowedHeaders,
+            AllowedDestinationHosts = _requestPassThroughSet ? _headerPassThrough.AllowedDestinationHosts : defaults.AllowedDestinationHosts,
+            StrippedClientHeaders = new HashSet<string>(
+                defaults.StrippedClientHeaders.Concat(_headerPassThrough.StrippedClientHeaders),
+                StringComparer.OrdinalIgnoreCase),
+            AllowedResponseHeaders = _responsePassThroughSet ? _headerPassThrough.AllowedResponseHeaders : defaults.AllowedResponseHeaders,
+            TrustedForwardingProxies = defaults.TrustedForwardingProxies,
+        };
+    }
 
     /// <summary>
     /// Test-only accessor for the configured backend method and URL.
@@ -151,6 +207,14 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
             _backendAuthPolicy,
             _services.GetService<IBackendAuthHandlerRegistry>(),
             $"raw-forward endpoint '{_routePattern}'");
+
+        // Independent of the backend-auth policy: a host the caller can choose is where the
+        // BFF's own credentials go just as well as the user's token.
+        if (RouteUrlInterpolator.HasPlaceholderInAuthority(_backendUrl))
+        {
+            throw new InvalidOperationException(
+                $"Raw-forward endpoint '{_routePattern}': {RouteUrlInterpolator.AuthorityPlaceholderMessage(_backendUrl)}");
+        }
 
         // A BearerToken/TokenExchange policy forwards the user's token to the backend, so the
         // destination must clear PortaCore:TrustedHosts at startup - same guarantee the transformer
@@ -190,7 +254,7 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
         var transformerName = typeof(TTransformer).Name;
         var routePattern = _routePattern;
         var httpMethod = _httpMethod;
-        var headerPassThrough = _headerPassThrough ?? _options.DefaultRawForwardHeaderPassThrough;
+        var headerPassThrough = EffectiveHeaderPassThrough();
         var maxResponseBytes = _options.MaxRawForwardResponseBytes;
         var readIdleTimeout = _options.RawForwardReadIdleTimeout;
         // Defense-in-depth: the auth metadata we attach below can be overridden by a caller
@@ -254,7 +318,7 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
             var metrics = enableTelemetry ? context.RequestServices.GetService<PortaMetrics>() : null;
 
             // Fixed category activity name; the specific transformer is carried on the
-            // bff.transformation.strategy tag (set below) so span cardinality stays bounded.
+            // porta.transformation.strategy tag (set below) so span cardinality stays bounded.
             using var activity = enableTelemetry
                 ? PortaActivitySource.Source.StartActivity(PortaActivitySource.Activities.RawForward, ActivityKind.Server)
                 : null;
@@ -277,11 +341,20 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
                 // present credentials populate the context, anonymous hits are deliberate.
                 // AllowAnonymous (explicitly or by default): credential-blind - the provider is
                 // never consulted and the transformer always sees an empty AuthContext.
-                // (Resolution records the bff.authentication span + bff.auth.* metrics.)
+                // (Resolution records the porta.authentication span + porta.auth.* metrics.)
                 var authContext = enforceUserIdentity || optionalUserIdentity
                     ? await AuthInstrumentation.ResolveAsync(
                         authProvider, context, allowOptional: !enforceUserIdentity, metrics, enableTelemetry)
                     : AuthenticationContext.Unauthenticated();
+
+                // The identity gate above saw the principal as it was when the request arrived.
+                // If resolving the context just signed the session out (refresh token rejected by
+                // the IdP), an endpoint that requires a user must not carry on with an empty one.
+                if (enforceUserIdentity && SessionTermination.IsTerminated(context))
+                {
+                    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    return;
+                }
 
                 // AllowAnonymousWithOptionalAuth(policy): the authenticated treatment is gated on
                 // the policy. A credentialed caller that fails it is served the anonymous view
@@ -307,9 +380,7 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
                     HttpContext = context,
                     AuthContext = authContext,
                     CancellationToken = context.RequestAborted,
-                    RouteValues = context.Request.RouteValues.ToDictionary(
-                        kvp => kvp.Key,
-                        kvp => kvp.Value),
+                    RouteValues = TransformerContextValues.CopyRouteValues(context.Request.RouteValues),
                     QueryParameters = context.Request.Query.ToDictionary(
                         kvp => kvp.Key,
                         kvp => kvp.Value),
@@ -392,8 +463,10 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
                 // headers collection silently rejects them, so they must be lifted onto the forwarded
                 // StreamContent instead of being dropped (Content-Encoding, Content-Disposition, ...).
                 var contentHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                // Tracks exactly which headers (and values) were copied from the client so the
-                // post-rewrite re-scope below can distinguish them from transformer-set headers.
+                // Tracks exactly which headers (and values) were copied from the client so they can
+                // be told apart from what the transformer sets in ModifyRequest: for the
+                // client/transformer separation right after the hook, and for the post-rewrite
+                // re-scope below.
                 var clientForwardedHeaders = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
                 foreach (var (key, value) in transformerContext.RequestHeaders)
                 {
@@ -413,15 +486,39 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
                         continue;
                     }
 
-                    var clientValues = value.ToArray();
-                    if (tempRequest.Headers.TryAddWithoutValidation(key, clientValues))
+                    if (tempRequest.Headers.TryAddWithoutValidation(key, value.ToArray())
+                        && tempRequest.Headers.TryGetValues(key, out var copiedValues))
                     {
-                        clientForwardedHeaders[key] = clientValues!;
+                        // Read back rather than kept from the client's array: the collection
+                        // splits list-valued standard headers (Accept, ...) into single values,
+                        // and the comparison after ModifyRequest must see the same shape.
+                        clientForwardedHeaders[key] = copiedValues.ToArray();
                     }
+                }
+
+                // The forwarded body keeps the inbound length when the client declared one, so
+                // the backend receives a Content-Length request instead of a chunked one (some
+                // backends and upload APIs refuse chunked bodies). HttpRequest.ContentLength is
+                // the value the server already validated and enforces on the body stream - the
+                // client's raw header text is never copied. It only describes the stream the
+                // request arrived with: once a middleware has replaced the body (request
+                // decompression, a transforming filter) the length no longer fits, and the body
+                // is forwarded chunked as it would be without a declared length.
+                if (requestBody != null
+                    && context.Request.ContentLength is { } inboundContentLength
+                    && b17s.Porta.Extensions.OriginalRequestBodyFeature.DeclaredLengthDescribesBody(context))
+                {
+                    contentHeaders["Content-Length"] = inboundContentLength.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 }
 
                 // Let transformer modify request
                 transformer.ModifyRequest(tempRequest, transformerContext);
+
+                // What ModifyRequest left on the request, with client values and transformer
+                // values separated: a header the transformer added to must not reach the backend
+                // mixed with what the client sent under the same name.
+                var forwardedHeaders = RawForwardHeaderFilter.SeparateClientAndTransformerHeaders(
+                    tempRequest.Headers, clientForwardedHeaders, out var clientOwnedHeaders);
 
                 // Honour a URL rewrite performed in ModifyRequest. The hook is documented to allow
                 // "modify the URL" (see IRawTransformer.ModifyRequest), but the rewritten RequestUri
@@ -443,27 +540,17 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
                 string? finalHost = Uri.TryCreate(finalUrl, UriKind.Absolute, out var finalUri) ? finalUri.Host : null;
                 if (!string.Equals(finalHost, destinationHost, StringComparison.OrdinalIgnoreCase))
                 {
-                    foreach (var (key, clientValues) in clientForwardedHeaders)
+                    foreach (var key in clientOwnedHeaders)
                     {
-                        if (ShouldForwardClientHeader(key, finalHost, remoteIp, headerPassThrough))
+                        if (!ShouldForwardClientHeader(key, finalHost, remoteIp, headerPassThrough))
                         {
-                            continue;
-                        }
-
-                        if (tempRequest.Headers.TryGetValues(key, out var currentValues)
-                            && currentValues.SequenceEqual(clientValues, StringComparer.Ordinal))
-                        {
-                            tempRequest.Headers.Remove(key);
+                            forwardedHeaders.Remove(key);
                         }
                     }
                 }
 
                 // Update backend request URL + headers from the modified temp request
-                var customHeaders = new Dictionary<string, string>();
-                foreach (var header in tempRequest.Headers)
-                {
-                    customHeaders[header.Key] = string.Join(",", header.Value);
-                }
+                var customHeaders = RawForwardHeaderFilter.JoinValues(forwardedHeaders);
                 backendRequest = backendRequest with { Url = finalUrl, Headers = customHeaders, ContentHeaders = contentHeaders };
 
                 // Call backend
@@ -517,6 +604,20 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
                     activity?.SetTag(PortaActivitySource.Tags.HttpStatusCode, mappedStatus);
                     activity?.SetStatus(ActivityStatusCode.Error);
                     return;
+                }
+
+                // A body the backend itself declares larger than the cap is refused here, before a
+                // status, header or byte of it is relayed. The streaming check in CopyBoundedAsync
+                // only trips once the running total passes the cap, and by then earlier chunks are
+                // on the wire and all that is left is to abort the connection. (HEAD and 304 carry
+                // the length of a body that is not sent.)
+                if (maxResponseBytes > 0
+                    && response.Content?.Headers.ContentLength is { } declaredLength
+                    && declaredLength > maxResponseBytes
+                    && !HttpMethods.IsHead(effectiveBackendMethod)
+                    && backendStatus != StatusCodes.Status304NotModified)
+                {
+                    throw new RawForwardResponseTooLargeException(maxResponseBytes);
                 }
 
                 context.Response.StatusCode = backendStatus;
@@ -594,8 +695,10 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
                     context.Response.StatusCode = 502;
                     await context.Response.WriteAsJsonAsync(new { error = "Backend response too large" }, context.RequestAborted);
                 }
-                // If we already started streaming, the connection is left in a torn state - that
-                // is the right outcome: the client must not be fed a "complete" body we truncated.
+                else
+                {
+                    AbortTruncatedResponse(context);
+                }
             }
             catch (RawForwardReadTimeoutException ex)
             {
@@ -609,13 +712,34 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
                     context.Response.StatusCode = 504;
                     await context.Response.WriteAsJsonAsync(new { error = "Backend response stalled" }, context.RequestAborted);
                 }
+                else
+                {
+                    AbortTruncatedResponse(context);
+                }
+            }
+            catch (BadHttpRequestException ex)
+            {
+                // The server rejected the client's request while its body was being streamed to
+                // the backend: too large (413), sent too slowly (408), malformed framing (400).
+                // BackendCaller surfaces it as it is; answer with its status, as the typed
+                // endpoints do, instead of reporting a backend failure.
+                logger.LogWarning("Raw forward rejected the request body: {StatusCode}", ex.StatusCode);
+                activity?.SetStatus(ActivityStatusCode.Error, "Bad request");
+                activity?.SetTag(PortaActivitySource.Tags.ErrorType, nameof(BadHttpRequestException));
+
+                if (!context.Response.HasStarted)
+                {
+                    context.Response.Clear();
+                    context.Response.StatusCode = ex.StatusCode;
+                    await context.Response.WriteAsJsonAsync(new { error = "Invalid request" }, context.RequestAborted);
+                }
             }
             catch (HttpRequestException ex)
             {
                 logger.LogError(ex, "Raw forward backend call failed: {Method} {Url}",
                     backendMethod, backendUrl);
 
-                activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+                activity.RecordError(ex, context.RequestServices);
 
                 if (!context.Response.HasStarted)
                 {
@@ -624,6 +748,10 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
                     context.Response.Clear();
                     context.Response.StatusCode = 502;
                     await context.Response.WriteAsJsonAsync(new { error = "Backend service unavailable" }, context.RequestAborted);
+                }
+                else
+                {
+                    AbortTruncatedResponse(context);
                 }
             }
             catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
@@ -637,7 +765,7 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
             {
                 logger.LogError(ex, "Raw forward execution failed");
 
-                activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+                activity.RecordError(ex, context.RequestServices);
 
                 if (!context.Response.HasStarted)
                 {
@@ -645,6 +773,10 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
                     context.Response.Clear();
                     context.Response.StatusCode = 500;
                     await context.Response.WriteAsJsonAsync(new { error = "Internal server error" }, context.RequestAborted);
+                }
+                else
+                {
+                    AbortTruncatedResponse(context);
                 }
             }
             finally
@@ -703,6 +835,14 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
         return routeHandler;
     }
 
+
+    /// <summary>
+    /// Ends a response that failed after its body had started. Returning normally would let the
+    /// server finish the response cleanly - for a chunked body, with a valid terminating chunk -
+    /// so the client (and any cache in between) would take the truncated body for a complete one.
+    /// Aborting the connection is the only way left to signal that it is not.
+    /// </summary>
+    private static void AbortTruncatedResponse(HttpContext context) => context.Abort();
 
     /// <summary>
     /// Streams <paramref name="source"/> into <paramref name="destination"/> in chunks, aborting
@@ -781,31 +921,7 @@ public sealed class RawForwardEndpointBuilder<TTransformer> : BffEndpointBuilder
     /// an HTTP/2 DATA-frame body that omits both Content-Length and Transfer-Encoding.
     /// </remarks>
     internal static bool RequestHasBody(HttpRequest request)
-    {
-        if (request.ContentLength is > 0)
-        {
-            return true;
-        }
-
-        // Chunked uploads omit Content-Length; detect them via Transfer-Encoding: chunked.
-        var transferEncoding = request.Headers.TransferEncoding;
-        if (transferEncoding.Count > 0
-            && transferEncoding.Any(v => v != null && v.Contains("chunked", StringComparison.OrdinalIgnoreCase)))
-        {
-            return true;
-        }
-
-        // A client that explicitly declared Content-Length: 0 promised no body - honour that rather
-        // than falling through to the HTTP/2/3 framing probe, which would otherwise allow one.
-        if (request.ContentLength is 0)
-        {
-            return false;
-        }
-
-        // HTTP/2 / HTTP/3 DATA-frame bodies carry neither Content-Length nor Transfer-Encoding.
-        // CanHaveBody reflects the transport END_STREAM flag - the only reliable framed-body signal.
-        return request.HttpContext.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody ?? false;
-    }
+        => RequestBodyDetection.HasBody(request);
 
     private static bool ShouldForwardClientHeader(
         string headerName,
@@ -883,16 +999,34 @@ internal static class RawForwardHeaderFilter
 
     /// <summary>
     /// Forwarding-metadata headers that let an upstream peer claim the original client IP,
-    /// host, or scheme: the standard <c>Forwarded</c> header (RFC 7239) and the de-facto
-    /// <c>X-Forwarded-*</c> family. A malicious client can spoof these, so raw-forward strips
+    /// host, scheme or URL: the standard <c>Forwarded</c> header (RFC 7239), the de-facto
+    /// <c>X-Forwarded-*</c> family, and the vendor headers that carry the same claims under
+    /// other names (<c>X-Real-IP</c>, <c>X-Client-IP</c>, <c>True-Client-IP</c>,
+    /// <c>X-Cluster-Client-IP</c>, <c>X-Original-URL</c>, <c>X-Rewrite-URL</c>,
+    /// <c>X-Original-Host</c>). A malicious client can spoof these, so raw-forward strips
     /// them by default. They are honoured only when the inbound connection originates from a
     /// configured reverse proxy (see <see cref="RawForwardHeaderPassThrough.TrustedForwardingProxies"/>)
     /// or when explicitly opted in via <see cref="RawForwardHeaderPassThrough.AllowedHeaders"/>.
     /// </summary>
     public static bool IsForwardingHeader(string headerName)
     {
+        // `X_Forwarded_For` is a different header to this filter and to HTTP, but not to the
+        // backend: CGI-style stacks (WSGI, PHP, FastCGI) expose both spellings as the one
+        // variable HTTP_X_FORWARDED_FOR. Classify by the name such a backend will see.
+        if (headerName.Contains('_'))
+        {
+            headerName = headerName.Replace('_', '-');
+        }
+
         return headerName.Equals("Forwarded", StringComparison.OrdinalIgnoreCase) ||
-               headerName.StartsWith("X-Forwarded-", StringComparison.OrdinalIgnoreCase);
+               headerName.StartsWith("X-Forwarded-", StringComparison.OrdinalIgnoreCase) ||
+               headerName.Equals("X-Real-IP", StringComparison.OrdinalIgnoreCase) ||
+               headerName.Equals("X-Client-IP", StringComparison.OrdinalIgnoreCase) ||
+               headerName.Equals("True-Client-IP", StringComparison.OrdinalIgnoreCase) ||
+               headerName.Equals("X-Cluster-Client-IP", StringComparison.OrdinalIgnoreCase) ||
+               headerName.Equals("X-Original-URL", StringComparison.OrdinalIgnoreCase) ||
+               headerName.Equals("X-Rewrite-URL", StringComparison.OrdinalIgnoreCase) ||
+               headerName.Equals("X-Original-Host", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -936,7 +1070,11 @@ internal static class RawForwardHeaderFilter
     /// Headers from the backend response that must not flow to the client by default.
     /// Set-Cookie would let a backend plant cookies on the BFF's domain (potentially
     /// shadowing the BFF session cookie); HSTS / CSP / Server / X-Powered-By are policy
-    /// or fingerprinting headers the BFF should own rather than relay verbatim.
+    /// or fingerprinting headers the BFF should own rather than relay verbatim. The browser
+    /// applies the remaining ones to the BFF origin as well: <c>Clear-Site-Data</c> would let a
+    /// backend delete the session cookie, <c>Access-Control-*</c> would let it decide which
+    /// other sites may read cookie-authenticated BFF responses, and <c>Alt-Svc</c> would let it
+    /// redirect later requests for the BFF origin to another endpoint.
     /// </summary>
     public static bool IsSensitiveBackendResponseHeader(string headerName)
     {
@@ -945,7 +1083,10 @@ internal static class RawForwardHeaderFilter
                headerName.Equals("Content-Security-Policy", StringComparison.OrdinalIgnoreCase) ||
                headerName.Equals("Content-Security-Policy-Report-Only", StringComparison.OrdinalIgnoreCase) ||
                headerName.Equals("Server", StringComparison.OrdinalIgnoreCase) ||
-               headerName.Equals("X-Powered-By", StringComparison.OrdinalIgnoreCase);
+               headerName.Equals("X-Powered-By", StringComparison.OrdinalIgnoreCase) ||
+               headerName.Equals("Clear-Site-Data", StringComparison.OrdinalIgnoreCase) ||
+               headerName.Equals("Alt-Svc", StringComparison.OrdinalIgnoreCase) ||
+               headerName.StartsWith("Access-Control-", StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool IsHeaderAllowed(string headerName, string? destinationHost, RawForwardHeaderPassThrough passThrough)
@@ -964,9 +1105,96 @@ internal static class RawForwardHeaderFilter
     }
 
     /// <summary>
+    /// Whether the header is named in <see cref="RawForwardHeaderPassThrough.StrippedClientHeaders"/>.
+    /// </summary>
+    public static bool IsStrippedClientHeader(string headerName, RawForwardHeaderPassThrough passThrough) =>
+        passThrough.StrippedClientHeaders.Contains(headerName, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Sorts the request headers left after <c>ModifyRequest</c> into what the client sent and
+    /// what the transformer set, and returns the headers to send to the backend.
+    /// </summary>
+    /// <remarks>
+    /// The client's headers are on the request while the hook runs, so <c>Headers.Add(name, value)</c>
+    /// on a name the client also sent appends to the client's values. Sent as they are, the
+    /// backend would read <c>client-value,transformer-value</c> - and a backend that takes the
+    /// first entry would act on the caller's choice for a header the integrator meant to own.
+    /// Three cases, judged against the <paramref name="clientSnapshot"/> taken before the hook:
+    /// <list type="bullet">
+    /// <item><description>Values unchanged: the header is still the client's (reported in
+    /// <paramref name="clientOwned"/>) and is forwarded as before.</description></item>
+    /// <item><description>The client's values followed by more: the transformer added to it. The
+    /// client's values are dropped and only the added ones are sent.</description></item>
+    /// <item><description>Anything else (new header, replaced values): the transformer's, sent as
+    /// set. This is how a transformer combines on purpose - it reads the client value from the
+    /// context and sets one value of its own.</description></item>
+    /// </list>
+    /// </remarks>
+    public static Dictionary<string, string[]> SeparateClientAndTransformerHeaders(
+        System.Net.Http.Headers.HttpRequestHeaders headers,
+        IReadOnlyDictionary<string, string[]> clientSnapshot,
+        out List<string> clientOwned)
+    {
+        var result = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+        clientOwned = [];
+
+        foreach (var header in headers)
+        {
+            var current = header.Value.ToArray();
+            if (clientSnapshot.TryGetValue(header.Key, out var clientValues))
+            {
+                if (current.AsSpan().SequenceEqual(clientValues))
+                {
+                    clientOwned.Add(header.Key);
+                    result[header.Key] = current;
+                    continue;
+                }
+
+                if (current.Length > clientValues.Length
+                    && current.AsSpan(0, clientValues.Length).SequenceEqual(clientValues))
+                {
+                    current = current[clientValues.Length..];
+                }
+            }
+
+            result[header.Key] = current;
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Puts the values of each header back into the one string that goes on the wire.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="System.Net.Http.Headers.HttpRequestHeaders"/> hands a header back as the values
+    /// it parsed it into, and what separates them depends on the header: a comma for the list
+    /// headers (<c>Accept</c>, ...), but a space for the product tokens and comments of
+    /// <c>User-Agent</c>. Joined with a comma throughout, the backend would receive
+    /// <c>Mozilla/5.0,(X11; Linux x86_64),AppleWebKit/537.36</c>. The header collection knows the
+    /// separator of every header it splits, so it does the joining.
+    /// </remarks>
+    public static Dictionary<string, string> JoinValues(IReadOnlyDictionary<string, string[]> headers)
+    {
+        var joined = new Dictionary<string, string>(headers.Count);
+        using var scratch = new HttpRequestMessage();
+        foreach (var (name, values) in headers)
+        {
+            joined[name] = values.Length == 1
+                ? values[0]
+                : scratch.Headers.TryAddWithoutValidation(name, values)
+                    ? scratch.Headers.NonValidated[name].ToString()
+                    : string.Join(", ", values);
+        }
+
+        return joined;
+    }
+
+    /// <summary>
     /// Determines whether an inbound client header should be forwarded to the backend
-    /// in raw-forward mode. Strips hop-by-hop and sensitive headers unless the latter
-    /// are explicitly opted in via <paramref name="passThrough"/>.
+    /// in raw-forward mode. Strips hop-by-hop headers, headers named in
+    /// <see cref="RawForwardHeaderPassThrough.StrippedClientHeaders"/>, and sensitive headers
+    /// unless the latter are explicitly opted in via <paramref name="passThrough"/>.
     /// </summary>
     public static bool ShouldForwardClientHeader(
         string headerName,
@@ -980,6 +1208,13 @@ internal static class RawForwardHeaderFilter
         }
 
         if (IsRequestFramingHeader(headerName))
+        {
+            return false;
+        }
+
+        // Before the allow-list and the trusted-proxy rule: a header the integrator named as
+        // never coming from the client is not re-opened by either.
+        if (IsStrippedClientHeader(headerName, passThrough))
         {
             return false;
         }

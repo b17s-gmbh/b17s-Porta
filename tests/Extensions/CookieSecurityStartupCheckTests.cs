@@ -104,6 +104,107 @@ public class CookieSecurityStartupCheckTests
     }
 
     [Fact]
+    public async Task Production_RequireHttpsMetadataFalse_Acknowledged_WarnsAndStarts()
+    {
+        var capture = new CapturingLoggerProvider();
+        var services = BuildServices(
+            capture,
+            Environments.Production,
+            overrides: new() { ["SessionAuthentication:RequireHttpsMetadata"] = "false" });
+        services.AcknowledgeHttpIdpMetadata(reason: "in-cluster IdP");
+
+        var sp = services.BuildServiceProvider();
+        var hosted = ResolveStartupCheck(sp);
+
+        await hosted.StartAsync(CancellationToken.None);
+
+        Assert.Contains(capture.Entries, e => e.EventId.Id == 14714);
+        Assert.DoesNotContain(capture.Entries, e => e.EventId.Id == 14703);
+    }
+
+    [Fact]
+    public async Task Production_HttpOnlyDisabled_Throws()
+    {
+        // A session cookie scripts can read is one XSS away from a stolen session.
+        var services = BuildServices(
+            capture: null,
+            Environments.Production,
+            overrides: new() { ["SessionAuthentication:Cookie:HttpOnly"] = "false" });
+        var hosted = ResolveStartupCheck(services.BuildServiceProvider());
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => hosted.StartAsync(CancellationToken.None));
+        Assert.Contains("HttpOnly", ex.Message);
+    }
+
+    [Fact]
+    public async Task Development_HttpOnlyDisabled_LogsWarningAndDoesNotThrow()
+    {
+        var capture = new CapturingLoggerProvider();
+        var services = BuildServices(
+            capture,
+            Environments.Development,
+            overrides: new() { ["SessionAuthentication:Cookie:HttpOnly"] = "false" });
+        var hosted = ResolveStartupCheck(services.BuildServiceProvider());
+
+        await hosted.StartAsync(CancellationToken.None);
+
+        Assert.Contains(capture.Entries, e => e.EventId.Id == 14709 && e.Level == LogLevel.Warning);
+    }
+
+    [Fact]
+    public async Task Production_HandlerOptionsLoosenedDirectly_Throws()
+    {
+        // SessionAuthentication says nothing is wrong; the handler options, set directly, do.
+        foreach (var loosen in new Action<IServiceCollection>[]
+                 {
+                     s => s.PostConfigure<CookieAuthenticationOptions>(
+                         CookieAuthenticationDefaults.AuthenticationScheme, o => o.Cookie.HttpOnly = false),
+                     s => s.PostConfigure<CookieAuthenticationOptions>(
+                         CookieAuthenticationDefaults.AuthenticationScheme,
+                         o => o.Cookie.SecurePolicy = Microsoft.AspNetCore.Http.CookieSecurePolicy.SameAsRequest),
+                     s => s.Configure<Microsoft.AspNetCore.Authentication.OpenIdConnect.OpenIdConnectOptions>(
+                         Microsoft.AspNetCore.Authentication.OpenIdConnect.OpenIdConnectDefaults.AuthenticationScheme,
+                         o => o.RequireHttpsMetadata = false),
+                 })
+        {
+            var services = BuildServices(new CapturingLoggerProvider(), Environments.Production, overrides: null);
+            loosen(services);
+
+            var hosted = ResolveStartupCheck(services.BuildServiceProvider());
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => hosted.StartAsync(CancellationToken.None));
+        }
+    }
+
+    [Fact]
+    public async Task Production_ConfigLoosened_ButHandlerOptionsTightenedAgain_DoesNotThrow()
+    {
+        var services = BuildServices(
+            new CapturingLoggerProvider(),
+            Environments.Production,
+            overrides: new() { ["SessionAuthentication:Cookie:HttpOnly"] = "false" });
+        services.PostConfigure<CookieAuthenticationOptions>(
+            CookieAuthenticationDefaults.AuthenticationScheme, o => o.Cookie.HttpOnly = true);
+
+        await ResolveStartupCheck(services.BuildServiceProvider()).StartAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task PkceDisabled_LogsWarning()
+    {
+        var capture = new CapturingLoggerProvider();
+        var services = BuildServices(
+            capture,
+            Environments.Production,
+            overrides: new() { ["SessionAuthentication:UsePkce"] = "false" });
+        var hosted = ResolveStartupCheck(services.BuildServiceProvider());
+
+        await hosted.StartAsync(CancellationToken.None);
+
+        Assert.Contains(capture.Entries, e => e.EventId.Id == 14711 && e.Level == LogLevel.Warning);
+    }
+
+    [Fact]
     public async Task Development_SecurePolicyDowngrade_LogsWarningAndDoesNotThrow()
     {
         var capture = new CapturingLoggerProvider();

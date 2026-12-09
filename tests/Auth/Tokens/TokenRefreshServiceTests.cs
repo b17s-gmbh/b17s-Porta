@@ -7,6 +7,7 @@ using b17s.Porta.Auth.Tokens;
 using b17s.Porta.Configuration;
 using b17s.Porta.Tests.Fixtures;
 
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
@@ -146,6 +147,51 @@ public sealed class TokenRefreshServiceTests
         Assert.True(result.IsInvalidGrant);
         Assert.Equal(RefreshFailureReason.InvalidGrant, result.Reason);
         Assert.Equal(1, handler.Calls);
+    }
+
+    [Fact]
+    public async Task RefreshAsync_Options_InvalidScope_StaysTransient_AndSaysWhy()
+    {
+        // A strict IdP answers a refresh that asks for a scope the session was never granted -
+        // one added to the configuration since the user signed in - with invalid_scope, on every
+        // refresh. That used to read like any other transient failure in the logs.
+        var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent("""{"error":"invalid_scope"}""", Encoding.UTF8, "application/json"),
+        });
+        var logger = new RecordingLogger();
+        var sut = Build(handler, logger: logger);
+        var options = new TokenRefreshOptions
+        {
+            TokenEndpoint = ValidOptions.TokenEndpoint,
+            ClientId = ValidOptions.ClientId,
+            ClientSecret = ValidOptions.ClientSecret,
+            Scope = "openid offline_access orders.write",
+        };
+
+        var result = await sut.RefreshAsync("refresh-123", options, TestContext.Current.CancellationToken);
+
+        Assert.Equal(RefreshFailureReason.Transient, result.Reason);
+        var entry = Assert.Single(logger.Entries, e => e.EventId == 14108);
+        Assert.Contains("'openid offline_access orders.write'", entry.Message);
+        // What is sent is unchanged.
+        Assert.Equal("openid offline_access orders.write", handler.LastForm!["scope"].Replace('+', ' '));
+    }
+
+    [Fact]
+    public async Task RefreshAsync_Options_InvalidGrant_IsNotReportedAsInvalidScope()
+    {
+        var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent("""{"error":"invalid_grant"}""", Encoding.UTF8, "application/json"),
+        });
+        var logger = new RecordingLogger();
+        var sut = Build(handler, logger: logger);
+
+        var result = await sut.RefreshAsync("refresh-123", ValidOptions, TestContext.Current.CancellationToken);
+
+        Assert.True(result.IsInvalidGrant);
+        Assert.DoesNotContain(logger.Entries, e => e.EventId == 14108);
     }
 
     [Fact]
@@ -319,7 +365,8 @@ public sealed class TokenRefreshServiceTests
         HttpMessageHandler handler,
         IDiscoveryService? discovery = null,
         SessionAuthenticationConfiguration? config = null,
-        PortaCoreOptions? core = null)
+        PortaCoreOptions? core = null,
+        ILogger<TokenRefreshService>? logger = null)
     {
         var factory = new SingleClientFactory(new HttpClient(handler));
         return new TokenRefreshService(
@@ -327,7 +374,19 @@ public sealed class TokenRefreshServiceTests
             discovery ?? new StubDiscoveryService(null),
             Options.Create(config ?? new SessionAuthenticationConfiguration()),
             new StaticOptionsMonitor<PortaCoreOptions>(core ?? new PortaCoreOptions()),
-            NullLogger<TokenRefreshService>.Instance);
+            logger ?? NullLogger<TokenRefreshService>.Instance);
+    }
+
+    private sealed class RecordingLogger : ILogger<TokenRefreshService>
+    {
+        public List<(int EventId, string Message)> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Entries.Add((eventId.Id, formatter(state, exception)));
     }
 
     private sealed class RecordingHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler

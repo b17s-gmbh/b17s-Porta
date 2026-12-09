@@ -86,6 +86,9 @@ internal sealed class ClientCredentialsTokenService(
 {
     private static readonly TimeSpan MaxExpiryMargin = TimeSpan.FromSeconds(60);
 
+    // How old a cached token must be before a backend 401 may replace it.
+    private static readonly TimeSpan MinForcedRefreshInterval = TimeSpan.FromSeconds(10);
+
     private readonly ConcurrentDictionary<string, Lazy<Task<CachedToken>>> _cache = new();
 
     // private_key_jwt key material per client (endpoint + client id), parsed once per configured value.
@@ -100,10 +103,15 @@ internal sealed class ClientCredentialsTokenService(
         // so discard it before minting. Only a COMPLETED entry is evicted - an in-flight fetch was
         // started after the rejected token was minted, so it is already fresh; join it instead of
         // duplicating the IdP round-trip.
+        // A token minted moments ago is left alone: minting another cannot help when the backend
+        // rejects even a fresh one, and without this floor every request to a backend that
+        // answers 401 for some other reason would cost a round trip to the IdP.
         if (forceRefresh
             && _cache.TryGetValue(key, out var rejected)
             && rejected.IsValueCreated
-            && rejected.Value.IsCompleted)
+            && rejected.Value.IsCompleted
+            && !(rejected.Value.IsCompletedSuccessfully
+                && timeProvider.GetUtcNow() - rejected.Value.Result.MintedAt < MinForcedRefreshInterval))
         {
             _cache.TryRemove(KeyValuePair.Create(key, rejected));
         }
@@ -116,8 +124,26 @@ internal sealed class ClientCredentialsTokenService(
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var mine = new Lazy<Task<CachedToken>>(
-                () => FetchTokenAsync(request),
+            // The eviction of a failed fetch is attached to the fetch itself. Leaving it to the
+            // callers that observe the failure misses the case where the only caller gave up
+            // (cancelled) before the fetch faulted: the dead task would then stay cached and fail
+            // every later request.
+            Lazy<Task<CachedToken>>? mine = null;
+            mine = new Lazy<Task<CachedToken>>(
+                () =>
+                {
+                    var fetch = FetchTokenAsync(request);
+                    _ = fetch.ContinueWith(
+                        faulted =>
+                        {
+                            _ = faulted.Exception;
+                            _cache.TryRemove(KeyValuePair.Create(key, mine!));
+                        },
+                        CancellationToken.None,
+                        TaskContinuationOptions.NotOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                    return fetch;
+                },
                 LazyThreadSafetyMode.ExecutionAndPublication);
             var entry = _cache.GetOrAdd(key, mine);
             var mintedByThisCall = ReferenceEquals(entry, mine);
@@ -239,7 +265,7 @@ internal sealed class ClientCredentialsTokenService(
 
         var expiresAt = ComputeExpiry(response.ExpiresIn);
         logger.ClientCredentialsTokenAcquired(clientId, response.ExpiresIn);
-        return new CachedToken(response.AccessToken, expiresAt);
+        return new CachedToken(response.AccessToken, expiresAt, timeProvider.GetUtcNow());
     }
 
     // Cache until a safety margin before the IdP's expiry so an entry is never served in its
@@ -269,7 +295,7 @@ internal sealed class ClientCredentialsTokenService(
         return string.Join('|', request.TokenEndpoint, request.ClientId, request.Scope, request.Audience, credentialHash);
     }
 
-    private sealed record CachedToken(string AccessToken, DateTimeOffset ExpiresAt);
+    private sealed record CachedToken(string AccessToken, DateTimeOffset ExpiresAt, DateTimeOffset MintedAt);
 }
 
 /// <summary>

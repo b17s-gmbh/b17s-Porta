@@ -51,4 +51,22 @@ internal static class HealthCheckTelemetry
             success ? null : failureDescription);
         activity.AddEvent(new ActivityEvent(PortaActivitySource.Events.HealthCheckPerformed));
     }
+
+    /// <summary>
+    /// Records a probe that failed with an exception. As on every other span, the status
+    /// carries the exception type; its message - which for a cache, database or socket failure
+    /// names internal hosts and endpoints - only with
+    /// <c>PortaCore:IncludeExceptionMessagesInTraces</c>.
+    /// </summary>
+    public static void FailProbe(Activity? activity, Exception exception, IServiceProvider services)
+    {
+        if (activity is null)
+        {
+            return;
+        }
+
+        activity.SetTag(PortaActivitySource.Tags.HealthStatus, "unhealthy");
+        activity.RecordError(exception, services);
+        activity.AddEvent(new ActivityEvent(PortaActivitySource.Events.HealthCheckPerformed));
+    }
 }

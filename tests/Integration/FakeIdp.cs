@@ -44,6 +44,13 @@ public sealed class FakeIdp : IDisposable
     /// <summary>The user the next authorize call will issue tokens for.</summary>
     public ClaimsIdentity NextUserIdentity { get; set; } = MakeDefaultIdentity();
 
+    /// <summary>
+    /// Body of the UserInfo response. When null, UserInfo echoes <c>sub</c>, <c>email</c> and
+    /// <c>name</c> of <see cref="NextUserIdentity"/>. Set it to model an IdP that keeps the
+    /// id_token small and serves profile claims from UserInfo only.
+    /// </summary>
+    public IDictionary<string, object?>? UserInfoResponse { get; set; }
+
     /// <summary>When true, the <c>refresh_token</c> grant returns <c>invalid_grant</c> - used to
     /// exercise the refresh-fails-no-rotation path.</summary>
     public bool FailRefreshGrant { get; set; }
@@ -56,6 +63,9 @@ public sealed class FakeIdp : IDisposable
     /// token, so a single refresh clears the near-expiry condition.
     /// </summary>
     public int InitialAccessTokenExpiresInSeconds { get; set; } = 3600;
+
+    /// <summary>Awaited at the start of every <c>refresh_token</c> grant - to act while a refresh is at the IdP.</summary>
+    public Func<Task>? DuringRefreshGrant { get; set; }
 
     public FakeIdp(string authority = "https://idp.test")
     {
@@ -114,6 +124,9 @@ public sealed class FakeIdp : IDisposable
 
     /// <summary>Total number of <c>refresh_token</c> grants served.</summary>
     public int RefreshGrantCount => Volatile.Read(ref _refreshGrantCalls);
+
+    /// <summary>The `scope` parameter of the last refresh grant, or null when it carried none.</summary>
+    public string? LastRefreshGrantScope { get; private set; }
 
     /// <summary>Total number of RFC 7009 revocation calls served (counts every POST to <c>/revoke</c>,
     /// including duplicates) so tests can assert the IdP saw a revocation without knowing the token.</summary>
@@ -255,6 +268,12 @@ public sealed class FakeIdp : IDisposable
         if (grantType == "refresh_token")
         {
             Interlocked.Increment(ref _refreshGrantCalls);
+            if (DuringRefreshGrant is { } duringRefreshGrant)
+            {
+                await duringRefreshGrant();
+            }
+
+            LastRefreshGrantScope = form.TryGetValue("scope", out var requestedScope) ? requestedScope.ToString() : null;
             var refreshToken = form["refresh_token"].ToString();
             if (FailRefreshGrant || !_refreshTokens.TryGetValue(refreshToken, out var existing))
             {
@@ -310,6 +329,10 @@ public sealed class FakeIdp : IDisposable
         {
             context.Response.StatusCode = 401;
             return Task.CompletedTask;
+        }
+        if (UserInfoResponse is not null)
+        {
+            return context.Response.WriteAsJsonAsync(UserInfoResponse);
         }
         return context.Response.WriteAsJsonAsync(new
         {

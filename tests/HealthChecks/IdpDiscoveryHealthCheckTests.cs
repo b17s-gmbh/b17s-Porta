@@ -31,14 +31,48 @@ public sealed class IdpDiscoveryHealthCheckTests
     [Fact]
     public async Task UnreachableIdp_ReportsFailureStatus()
     {
+        var thrown = new HttpRequestException("connection refused");
         var (check, _) = CreateCheck(
-            new StubHandler((_, _) => throw new HttpRequestException("connection refused")),
+            new StubHandler((_, _) => throw thrown),
             sessionAuthority: Authority);
 
         var result = await RunAsync(check, HealthStatus.Degraded);
 
         Assert.Equal(HealthStatus.Degraded, result.Status);
         Assert.Contains("unreachable", result.Description);
+        Assert.Same(thrown, result.Exception);
+    }
+
+    [Fact]
+    public async Task UnreachableIdp_DescriptionNamesTheExceptionType_NotItsMessage()
+    {
+        // The message of a connection or TLS failure names addresses, ports and certificates;
+        // the description is what health writers and dashboards show.
+        var (check, _) = CreateCheck(
+            new StubHandler((_, _) => throw new HttpRequestException(
+                HttpRequestError.ConnectionError, "No connection could be made to 10.1.2.3:8443")),
+            sessionAuthority: Authority);
+
+        var result = await RunAsync(check);
+
+        Assert.Equal("idp.test/.well-known/openid-configuration: unreachable (HttpRequestException: ConnectionError)",
+            result.Description);
+        Assert.DoesNotContain("10.1.2.3", result.Description);
+        Assert.IsType<HttpRequestException>(result.Exception);
+    }
+
+    [Fact]
+    public async Task SeveralUnreachableIdps_PassAllExceptions()
+    {
+        var (check, _) = CreateCheck(
+            new StubHandler((request, _) => throw new HttpRequestException(request.RequestUri!.Host)),
+            sessionAuthority: "https://one.test",
+            referenceTokenAuthority: "https://two.test");
+
+        var result = await RunAsync(check);
+
+        var aggregate = Assert.IsType<AggregateException>(result.Exception);
+        Assert.Equal(2, aggregate.InnerExceptions.Count);
     }
 
     [Fact]
@@ -242,8 +276,9 @@ public sealed class IdpDiscoveryHealthCheckTests
         var result = await RunAsync(check);
 
         Assert.Equal(HealthStatus.Degraded, result.Status);
-        Assert.Contains("not-a-uri", result.Description);
-        Assert.Contains("not an absolute URI", result.Description);
+        // Named by its setting: the value itself is not echoed.
+        Assert.Equal("SessionAuthentication.Authority is not an absolute URI", result.Description);
+        Assert.DoesNotContain("not-a-uri", result.Description);
     }
 
     [Fact]
@@ -257,7 +292,8 @@ public sealed class IdpDiscoveryHealthCheckTests
         var result = await RunAsync(check);
 
         Assert.Equal(HealthStatus.Degraded, result.Status);
-        Assert.Contains("not-a-uri", result.Description);
+        Assert.Contains("ReferenceTokenAuthOptions.Authority is not an absolute URI", result.Description);
+        Assert.DoesNotContain("not-a-uri", result.Description);
         // The valid authority was reachable, but the invalid one still fails the aggregate. With a
         // mix present, endpoint keys carry the [i] suffix rather than the single-endpoint bare key.
         Assert.Equal("good.test/.well-known/openid-configuration", result.Data["endpoint[0]"]);

@@ -52,10 +52,35 @@ namespace b17s.Porta.Auth.Tokens;
 internal sealed class DistributedCacheRefreshLock(
     IDistributedCache cache,
     TimeProvider? timeProvider = null,
-    ILogger<DistributedCacheRefreshLock>? logger = null) : IRefreshLock
+    ILogger<DistributedCacheRefreshLock>? logger = null,
+    Microsoft.Extensions.Options.IOptions<b17s.Porta.Configuration.SessionAuthenticationConfiguration>? configuration = null) : IRefreshLock
 {
-    private const string KeyPrefix = "porta:refresh-lock:";
-    private static readonly TimeSpan LockTtl = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan MinLockTtl = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan TicketWriteAllowance = TimeSpan.FromSeconds(10);
+
+    // Discovery metadata, JWKS, refresh grant.
+    private const int IdpCallsPerRefresh = 3;
+
+    private readonly TimeSpan _lockTtl = LockTtlFor(configuration?.Value.Resilience?.RequestTimeoutSeconds);
+
+    /// <summary>
+    /// The lock must outlive the longest refresh it can guard, or a second replica takes it
+    /// while the first is still waiting for the IdP and both spend the same refresh token. A
+    /// refresh is at most three calls through the token client - a cold discovery is two of
+    /// them, the metadata document and then the JWKS it points to, and the grant is the third -
+    /// each bounded by the client's total timeout of twice
+    /// <c>Resilience.RequestTimeoutSeconds</c>; ten seconds on top cover writing the ticket back.
+    /// </summary>
+    internal static TimeSpan LockTtlFor(double? requestTimeoutSeconds)
+    {
+        if (requestTimeoutSeconds is not > 0)
+        {
+            return MinLockTtl;
+        }
+
+        var worstCase = TimeSpan.FromSeconds(requestTimeoutSeconds.Value * 2 * IdpCallsPerRefresh) + TicketWriteAllowance;
+        return worstCase > MinLockTtl ? worstCase : MinLockTtl;
+    }
     private static readonly TimeSpan MinBackoff = TimeSpan.FromMilliseconds(25);
     private static readonly TimeSpan MaxBackoff = TimeSpan.FromMilliseconds(150);
 
@@ -63,7 +88,10 @@ internal sealed class DistributedCacheRefreshLock(
 
     public async Task<RefreshLockHandle> AcquireAsync(string lockKey, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
-        var cacheKey = KeyPrefix + lockKey;
+        // The lock key is the cache key as given. Porta's callers build it under the session
+        // namespace (SessionKeys.Prefix, see SessionCacheKeys), so every lock lands there along
+        // with the session's other entries - where per-namespace cache ACLs and key scans see it.
+        var cacheKey = lockKey;
         var token = Guid.NewGuid().ToString("N");
         var tokenBytes = Encoding.UTF8.GetBytes(token);
         var deadline = _timeProvider.GetUtcNow() + timeout;
@@ -83,7 +111,7 @@ internal sealed class DistributedCacheRefreshLock(
                     written = true;
                     await cache.SetAsync(cacheKey, tokenBytes, new DistributedCacheEntryOptions
                     {
-                        AbsoluteExpirationRelativeToNow = LockTtl,
+                        AbsoluteExpirationRelativeToNow = _lockTtl,
                     }, cancellationToken);
 
                     var verify = await cache.GetAsync(cacheKey, cancellationToken);
@@ -109,6 +137,15 @@ internal sealed class DistributedCacheRefreshLock(
                 // Cache outage: report not-acquired so the caller falls back to the stale
                 // token, instead of escalating an infrastructure fault into an auth failure.
                 logger?.RefreshLockCacheUnavailable(ex);
+
+                // The SET may have landed all the same - the fault can be the verify read, or
+                // the SET's own reply. Left in place, the entry would keep every replica from
+                // refreshing this user's token until it expires.
+                if (written)
+                {
+                    await ReleaseAsync(cacheKey, tokenBytes);
+                }
+
                 return RefreshLockHandle.NotAcquired;
             }
 
@@ -167,11 +204,11 @@ internal sealed class DistributedCacheRefreshLock(
 
 internal static partial class DistributedCacheRefreshLockLogging
 {
-    [LoggerMessage(EventId = 14405, Level = LogLevel.Warning,
+    [LoggerMessage(EventId = 14412, Level = LogLevel.Warning,
         Message = "Refresh-lock cache unavailable; treating lock as not acquired so the stale access token is served")]
     public static partial void RefreshLockCacheUnavailable(this ILogger logger, Exception ex);
 
-    [LoggerMessage(EventId = 14406, Level = LogLevel.Warning,
+    [LoggerMessage(EventId = 14413, Level = LogLevel.Warning,
         Message = "Refresh-lock release failed; the lock will self-evict when its TTL expires")]
     public static partial void RefreshLockReleaseFailed(this ILogger logger, Exception ex);
 }

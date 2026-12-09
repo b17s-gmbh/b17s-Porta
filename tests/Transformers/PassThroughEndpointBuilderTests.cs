@@ -237,12 +237,14 @@ public sealed class PassThroughEndpointBuilderTests
             // PassThrough wrapper doesn't accidentally bypass the underlying coercion.
             var backend = new MockBackendCaller()
                 .SetupResponse("https://backend.test/graphql", new EchoResponse { Echoed = "ok" });
+#pragma warning disable CS0618 // obsolete URL-only overload: still has to name the backend and force POST
             using var bff = await CreateBffAsync(endpoints => endpoints
                 .MapPassThrough<EchoResponse>()
                 .FromPost("/api/gql")
                 .ToGraphQL("https://backend.test/graphql")
                 .AllowAnonymous()
                 .Build(), backend);
+#pragma warning restore CS0618
 
             await bff.GetTestServer().CreateClient()
                 .PostAsync("/api/gql", content: null, TestContext.Current.CancellationToken);
@@ -336,6 +338,28 @@ public sealed class PassThroughEndpointBuilderTests
             var recorded = Assert.Single(backend.RecordedCalls);
             Assert.True(recorded.Request.EnableRetries);
             Assert.Equal(5, recorded.Request.MaxRetryAttempts);
+        }
+
+        [Theory]
+        [InlineData("00:00:00.100", false)]
+        [InlineData("00:00:00.200", true)]
+        [InlineData("09:36:00", true)]
+        public async Task ADefaultTimeoutTheRetryPipelineRejects_IsFineWithoutRetries_AndTheLimitsAreFineWithThem(string defaultTimeout, bool withRetries)
+        {
+            var options = new b17s.Porta.Configuration.PortaCoreOptions
+            {
+                DefaultTimeout = TimeSpan.Parse(defaultTimeout, System.Globalization.CultureInfo.InvariantCulture),
+            };
+
+            using var bff = await CreateBffAsync(endpoints =>
+            {
+                var builder = endpoints
+                    .MapPassThrough<EchoResponse>()
+                    .FromGet("/api/x")
+                    .ToBackend("GET", "https://backend.test/x")
+                    .AllowAnonymous();
+                (withRetries ? builder.WithRetries(3) : builder).Build();
+            }, new MockBackendCaller(), coreOptions: options);
         }
 
         [Fact]
@@ -646,7 +670,8 @@ public sealed class PassThroughEndpointBuilderTests
         Action<IEndpointRouteBuilder> configureEndpoints,
         IBackendCaller backend,
         bool authenticated = false,
-        bool withStubAuthScheme = false)
+        bool withStubAuthScheme = false,
+        b17s.Porta.Configuration.PortaCoreOptions? coreOptions = null)
     {
         var hostBuilder = new HostBuilder()
             .ConfigureWebHost(webHost =>
@@ -655,6 +680,10 @@ public sealed class PassThroughEndpointBuilderTests
                 webHost.ConfigureServices(services =>
                 {
                     services.AddRouting();
+                    if (coreOptions is not null)
+                    {
+                        services.AddSingleton(Options.Create(coreOptions));
+                    }
                     if (withStubAuthScheme)
                     {
                         services.AddAuthentication(StubAuthHandler.SchemeName)

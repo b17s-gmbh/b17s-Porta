@@ -96,7 +96,7 @@ public sealed class PortaTestHost
         _idp = idp;
         _serviceConfigs.Add(services =>
         {
-            services.AddReferenceTokenAuthentication(opts =>
+            services.AddPortaReferenceTokenAuthentication(opts =>
             {
                 opts.Authority = idp.Authority;
                 opts.ClientId = idp.ClientId;

@@ -7,10 +7,12 @@ name: Release
 # is only created after a successful publish, reruns after a partial failure are
 # safe and idempotent.
 #
-# Who can release is enforced by the 'nuget-release' environment's protection rules
-# (required reviewers / deployment branch policy), which are applied server-side
-# regardless of branch contents — an in-workflow guard would not be, since anyone
-# able to dispatch could edit it out on a branch.
+# Releases only run from main: the first step refuses any other ref. That guard
+# stops accidental dispatches from a branch or tag, but it is not a security
+# boundary — anyone able to dispatch could edit it out on a branch. Who can release
+# is enforced by the 'nuget-release' environment's protection rules (required
+# reviewers / deployment branch policy), which are applied server-side regardless of
+# branch contents.
 on:
   workflow_dispatch:
 
@@ -30,8 +32,17 @@ jobs:
       id-token: write
 
     steps:
+      - name: Require the default branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Releases must be dispatched from 'refs/heads/main', not '${GITHUB_REF}'."
+            exit 1
+          fi
+
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
 
@@ -85,12 +96,64 @@ jobs:
           fi
           echo "exists=$exists" >> "$GITHUB_OUTPUT"
 
+      - name: Write link rewriter
+        if: steps.tag_check.outputs.exists == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Neither GitHub release bodies nor nuget.org resolve repo-relative markdown links,
+          # so the release notes and the packed README get them rewritten to absolute URLs
+          # pinned to the tag being released. Absolute URLs, '#anchor' links and fenced code
+          # blocks are left alone. Both files live in the repository root, so a relative
+          # target is already a repo-relative path. Variables: repo (https://github.com/o/r),
+          # raw (https://raw.githubusercontent.com/o/r), ref (the tag).
+          cat > "$RUNNER_TEMP/absolutize-links.awk" <<'AWK'
+          # True when the link text closed at the end of 'prefix' belongs to an image ('![').
+          function is_image(prefix,    i, depth, c) {
+            depth = 0
+            for (i = length(prefix); i > 0; i--) {
+              c = substr(prefix, i, 1)
+              if (c == "]") depth++
+              else if (c == "[") {
+                if (depth == 0) return (i > 1 && substr(prefix, i - 1, 1) == "!")
+                depth--
+              }
+            }
+            return 0
+          }
+          /^[ \t]*(```|~~~)/ { in_fence = !in_fence; print; next }
+          in_fence { print; next }
+          {
+            line = $0
+            out = ""
+            while (match(line, /\]\([^) \t]+/)) {
+              out = out substr(line, 1, RSTART - 1)
+              target = substr(line, RSTART + 2, RLENGTH - 2)
+              line = substr(line, RSTART + RLENGTH)
+              if (target ~ /^[A-Za-z][A-Za-z0-9+.-]*:/ || target ~ /^#/ || target ~ /^\/\// || target ~ /^</) {
+                # Absolute URL, mailto:, in-page anchor, protocol-relative or <bracketed>: keep.
+              } else if (target ~ /^\.\.\//) {
+                printf "::warning::Link target '%s' points outside the repository and was not rewritten.\n", target > "/dev/stderr"
+              } else {
+                sub(/^\.\//, "", target)
+                sub(/^\//, "", target)
+                if (is_image(out)) target = raw "/" ref "/" target
+                else if (target ~ /\/$/) target = repo "/tree/" ref "/" target
+                else target = repo "/blob/" ref "/" target
+              }
+              out = out "](" target
+            }
+            print out line
+          }
+          AWK
+
       - name: Validate CHANGELOG
         id: changelog
         if: steps.tag_check.outputs.exists == 'false'
         shell: bash
         env:
           PACKAGE_VERSION: ${{ steps.version.outputs.package_version }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           set -euo pipefail
 
@@ -107,13 +170,19 @@ jobs:
             exit 1
           fi
 
-          # Extract the release notes body (content under '## [X.Y.Z]' up to the next '## ').
+          # Extract the release notes body (content under '## [X.Y.Z]' up to the next '## '),
+          # with repo-relative links made absolute against the tag.
           notes_file="$(mktemp)"
           awk -v ver="$top_version" '
             $0 ~ "^## \\[" ver "\\]" { in_section = 1; next }
             in_section && /^## / { exit }
             in_section { print }
-          ' CHANGELOG.md > "$notes_file"
+          ' CHANGELOG.md \
+            | awk -f "$RUNNER_TEMP/absolutize-links.awk" \
+                -v repo="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+                -v raw="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}" \
+                -v ref="$TAG" \
+            > "$notes_file"
 
           # Trim leading/trailing blank lines.
           sed -i -e '/./,$!d' -e :a -e '/^\n*$/{$d;N;ba' -e '}' "$notes_file" || true
@@ -125,9 +194,12 @@ jobs:
 
       - name: Setup .NET
         if: steps.tag_check.outputs.exists == 'false'
-        uses: actions/setup-dotnet@v5
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
         with:
-          dotnet-version: '10.0.x'
+          # Both SDKs: the package is built for net10.0 and net11.0.
+          dotnet-version: |
+            10.0.x
+            11.0.x
 
       - name: Restore
         if: steps.tag_check.outputs.exists == 'false'
@@ -157,10 +229,30 @@ jobs:
 
       - name: Upload test results
         if: always() && steps.tag_check.outputs.exists == 'false'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-results
           path: '**/TestResults/*.trx'
+
+      - name: Rewrite README links for the package
+        if: steps.tag_check.outputs.exists == 'false'
+        shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # The project packs ../README.md as the package readme, so the checked-out copy is
+          # rewritten in place (this workspace is never committed; the tag is cut from
+          # GITHUB_SHA, not from the working tree).
+          awk -f "$RUNNER_TEMP/absolutize-links.awk" \
+            -v repo="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            -v raw="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}" \
+            -v ref="$TAG" \
+            README.md > "$RUNNER_TEMP/README.md"
+          mv "$RUNNER_TEMP/README.md" README.md
+          echo "----- Rewritten README links -----"
+          git diff --unified=0 -- README.md | grep -E '^[+-][^+-]' || echo "(none)"
+          echo "----------------------------------"
 
       - name: Pack
         if: steps.tag_check.outputs.exists == 'false'
@@ -176,14 +268,14 @@ jobs:
 
       - name: Upload package artifact
         if: steps.tag_check.outputs.exists == 'false'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nuget-package
           path: |
             ./artifacts/*.nupkg
             ./artifacts/*.snupkg
 
-      - name: Check NuGet version does not exist
+      - name: Check whether the version is on NuGet.org
         id: nuget_check
         if: steps.tag_check.outputs.exists == 'false'
         shell: bash
@@ -192,14 +284,24 @@ jobs:
         run: |
           set -euo pipefail
           # Flat container index lists all published versions for the (lowercased) package id.
+          # 404 means the package id has never been published; anything else but 200 is an
+          # error and must not be mistaken for "not published".
           id_lower="b17s.porta"
           url="https://api.nuget.org/v3-flatcontainer/${id_lower}/index.json"
+          status=$(curl -sSL --retry 3 -o nuget-versions.json -w '%{http_code}' "$url")
           exists=false
-          if curl -fsSL "$url" -o nuget-versions.json 2>/dev/null; then
-            if grep -qiF "\"${PACKAGE_VERSION}\"" nuget-versions.json; then
-              exists=true
-            fi
-          fi
+          case "$status" in
+            200)
+              if grep -qiF "\"${PACKAGE_VERSION}\"" nuget-versions.json; then
+                exists=true
+              fi
+              ;;
+            404) ;;
+            *)
+              echo "::error::Unexpected HTTP ${status} from ${url}."
+              exit 1
+              ;;
+          esac
           if [ "$exists" = "true" ]; then
             echo "::warning::Version '${PACKAGE_VERSION}' already exists on NuGet.org — the push will be skipped (tag/release will still be created)."
           else
@@ -210,7 +312,7 @@ jobs:
       - name: Authenticate to NuGet.org via trusted publishing
         id: nuget-login
         if: steps.tag_check.outputs.exists == 'false' && steps.nuget_check.outputs.exists == 'false'
-        uses: NuGet/login@v1
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         with:
           user: ${{ secrets.NUGET_USER }}
 

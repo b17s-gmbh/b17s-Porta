@@ -21,9 +21,37 @@ internal static class HttpClientExtensions
     /// challenge and validates it on callback. We extract that cookie from the
     /// 302 and replay it on the callback to satisfy the framework.
     /// </remarks>
-    public static async Task<HttpClient> LoginAsync(this IHost bff, FakeIdp idp, CancellationToken cancellationToken = default)
+    /// <param name="browserCookies">
+    /// Cookies the browser already holds and sends along on every hop - for instance the auth
+    /// cookie of a session that was ended server-side, which the browser was never told about.
+    /// </param>
+    public static async Task<HttpClient> LoginAsync(
+        this IHost bff, FakeIdp idp, CancellationToken cancellationToken = default, IEnumerable<string>? browserCookies = null)
+    {
+        var callbackResponse = await SendLoginCallbackAsync(bff, idp, cancellationToken, browserCookies);
+        Assert.Equal(HttpStatusCode.Redirect, callbackResponse.StatusCode);
+
+        var sessionCookies = ExtractCookies(callbackResponse);
+        var authenticated = bff.CreateAuthenticatedClient();
+        foreach (var cookie in sessionCookies)
+        {
+            authenticated.DefaultRequestHeaders.Add("Cookie", cookie);
+        }
+        return authenticated;
+    }
+
+    /// <summary>
+    /// Drives the code flow like <see cref="LoginAsync"/> and returns the BFF's answer to the
+    /// callback, whatever it is - for sign-ins that are expected to fail there.
+    /// </summary>
+    public static async Task<HttpResponseMessage> SendLoginCallbackAsync(
+        this IHost bff, FakeIdp idp, CancellationToken cancellationToken = default, IEnumerable<string>? browserCookies = null)
     {
         var client = bff.CreateAuthenticatedClient();
+        foreach (var cookie in browserCookies ?? [])
+        {
+            client.DefaultRequestHeaders.Add("Cookie", cookie);
+        }
 
         // Step 1: BFF login → 302 to IdP authorize, carrying the correlation cookie.
         var loginResponse = await client.GetAsync("/bff/login", cancellationToken);
@@ -37,21 +65,14 @@ internal static class HttpClientExtensions
         var callbackUrl = idpResponse.Headers.Location!;
 
         // Step 3: BFF callback → exchanges code, sets session cookie.
+        // HttpClient leaves its default Cookie header off a request that sets one of its own, so
+        // the cookies the browser already holds are added here as well.
         var callbackRequest = new HttpRequestMessage(HttpMethod.Get, callbackUrl.PathAndQuery);
-        foreach (var cookie in correlationCookies)
+        foreach (var cookie in correlationCookies.Concat(browserCookies ?? []))
         {
             callbackRequest.Headers.Add("Cookie", cookie);
         }
-        var callbackResponse = await client.SendAsync(callbackRequest, cancellationToken);
-        Assert.Equal(HttpStatusCode.Redirect, callbackResponse.StatusCode);
-
-        var sessionCookies = ExtractCookies(callbackResponse);
-        var authenticated = bff.CreateAuthenticatedClient();
-        foreach (var cookie in sessionCookies)
-        {
-            authenticated.DefaultRequestHeaders.Add("Cookie", cookie);
-        }
-        return authenticated;
+        return await client.SendAsync(callbackRequest, cancellationToken);
     }
 
     /// <summary>

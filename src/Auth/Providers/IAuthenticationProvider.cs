@@ -10,7 +10,7 @@ namespace b17s.Porta.Auth.Providers;
 /// The library provides three built-in implementations, each added by a registration extension:
 /// <list type="bullet">
 ///   <item>Session (cookie + OIDC tokens), registered by <c>AddPortaAuthentication</c></item>
-///   <item>Reference tokens via RFC 7662 introspection, registered by <c>AddReferenceTokenAuthentication</c></item>
+///   <item>Reference tokens via RFC 7662 introspection, registered by <c>AddPortaReferenceTokenAuthentication</c></item>
 ///   <item>JWT bearer via ASP.NET Core's JwtBearer handler (opt-in), registered by <c>AddPortaJwtAuthentication</c></item>
 /// </list>
 ///

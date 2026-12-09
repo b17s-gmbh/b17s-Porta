@@ -4,6 +4,7 @@ using b17s.Porta.Auth.Sessions;
 using b17s.Porta.Telemetry;
 
 using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
@@ -12,6 +13,78 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace b17s.Porta.Middleware;
+
+/// <summary>
+/// Evaluates the session admin policy the way the authorization middleware evaluates an
+/// endpoint's policy: the policy's own authentication schemes are authenticated first.
+/// </summary>
+/// <remarks>
+/// <c>IAuthorizationService.AuthorizeAsync(user, policyName)</c> only checks the requirements
+/// against the user it is handed - the default scheme's. A policy written for another scheme
+/// (<c>AddAuthenticationSchemes("Bearer")</c>, for admin tooling that sends a token) then never
+/// matches such a caller, and one meant to admit that scheme only is satisfied by any session
+/// cookie that meets the claim requirements.
+/// </remarks>
+internal static class SessionAdminAuthorization
+{
+    internal enum Outcome
+    {
+        Allowed,
+        Unauthenticated,
+        Forbidden,
+    }
+
+    /// <summary>
+    /// Evaluates the policy once per request. The pipeline branch and the middleware both ask -
+    /// the middleware must not rely on the branch being there - and the second answer is the
+    /// first one: authenticating the policy's schemes a second time would only repeat the work.
+    /// </summary>
+    internal static async Task<Outcome> EvaluateAsync(HttpContext context, string policyName)
+    {
+        var memoKey = new MemoKey(policyName);
+        if (context.Items.TryGetValue(memoKey, out var memo) && memo is Outcome known)
+        {
+            return known;
+        }
+
+        var outcome = await EvaluateCoreAsync(context, policyName);
+        context.Items[memoKey] = outcome;
+        return outcome;
+    }
+
+    // A private type as the key: nothing outside this class can read or plant an outcome.
+    private sealed record MemoKey(string PolicyName);
+
+    private static async Task<Outcome> EvaluateCoreAsync(HttpContext context, string policyName)
+    {
+        var services = context.RequestServices;
+        var policy = await services.GetRequiredService<IAuthorizationPolicyProvider>().GetPolicyAsync(policyName);
+        if (policy is null)
+        {
+            // Startup verifies the policy exists; a provider that stops returning it fails closed.
+            return context.User?.Identity?.IsAuthenticated == true ? Outcome.Forbidden : Outcome.Unauthenticated;
+        }
+
+        var evaluator = services.GetRequiredService<Microsoft.AspNetCore.Authorization.Policy.IPolicyEvaluator>();
+
+        // Authenticates the policy's schemes and makes the result the request's user; without
+        // schemes on the policy this is the user the authentication middleware already set.
+        var authentication = await evaluator.AuthenticateAsync(policy, context);
+        var authorization = await evaluator.AuthorizeAsync(policy, authentication, context, resource: context);
+
+        if (!authorization.Succeeded)
+        {
+            return authorization.Challenged ? Outcome.Unauthenticated : Outcome.Forbidden;
+        }
+
+        // A policy answers only for the requirements it lists. One without
+        // RequireAuthenticatedUser - built from RequireAssertion alone, say, on a network or
+        // header check - succeeds for a caller nobody authenticated. Session administration is
+        // never anonymous, whatever the policy leaves out: every action is audit-logged with the
+        // caller's identity, and the antiforgery check keys on how the caller authenticated.
+        return context.User?.Identity?.IsAuthenticated == true ? Outcome.Allowed : Outcome.Unauthenticated;
+    }
+}
 
 /// <summary>
 /// Middleware that provides session administration endpoints.
@@ -58,7 +131,10 @@ internal sealed class SessionAdminMiddleware(
             return;
         }
 
-        using var activity = PortaActivitySource.Source.StartActivity("bff.session_admin");
+        using var activity = PortaActivitySource.Source.StartActivity("porta.session_admin");
+
+        // Session lists carry user ids, IP addresses and user agents.
+        context.Response.Headers.CacheControl = "no-store";
 
         if (!await EnforceAdminAsync(context))
         {
@@ -103,14 +179,6 @@ internal sealed class SessionAdminMiddleware(
     {
         // Defense in depth: even if the outer pipeline branch was misconfigured,
         // this middleware refuses to act for unauthenticated or non-admin callers.
-        if (context.User?.Identity?.IsAuthenticated != true)
-        {
-            logger.AdminUnauthenticated(context.Request.Path.Value ?? string.Empty);
-            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-            await context.Response.WriteAsJsonAsync(new { error = "Authentication required" }, context.RequestAborted);
-            return false;
-        }
-
         var policyName = _options.RequirePolicy;
         if (string.IsNullOrEmpty(policyName))
         {
@@ -122,17 +190,23 @@ internal sealed class SessionAdminMiddleware(
             return false;
         }
 
-        var authService = context.RequestServices.GetRequiredService<IAuthorizationService>();
-        var result = await authService.AuthorizeAsync(context.User, policyName);
-        if (!result.Succeeded)
+        switch (await SessionAdminAuthorization.EvaluateAsync(context, policyName))
         {
-            logger.AdminAuthorizationFailed(GetCallerSubject(context.User), policyName);
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            await context.Response.WriteAsJsonAsync(new { error = "Access denied" }, context.RequestAborted);
-            return false;
-        }
+            case SessionAdminAuthorization.Outcome.Allowed:
+                return true;
 
-        return true;
+            case SessionAdminAuthorization.Outcome.Unauthenticated:
+                logger.AdminUnauthenticated(context.Request.Path.Value ?? string.Empty);
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                await context.Response.WriteAsJsonAsync(new { error = "Authentication required" }, context.RequestAborted);
+                return false;
+
+            default:
+                logger.AdminAuthorizationFailed(GetCallerSubject(context.User), policyName);
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await context.Response.WriteAsJsonAsync(new { error = "Access denied" }, context.RequestAborted);
+                return false;
+        }
     }
 
     /// <summary>
@@ -149,7 +223,7 @@ internal sealed class SessionAdminMiddleware(
             return true;
         }
 
-        if (!IsCookieAuthenticated(context.User))
+        if (!await IsCookieAuthenticatedAsync(context))
         {
             return true;
         }
@@ -188,8 +262,9 @@ internal sealed class SessionAdminMiddleware(
         }
     }
 
-    private static bool IsCookieAuthenticated(ClaimsPrincipal user)
+    private static async Task<bool> IsCookieAuthenticatedAsync(HttpContext context)
     {
+        var user = context.User;
         if (user.Identity is null || !user.Identity.IsAuthenticated)
         {
             return false;
@@ -207,7 +282,17 @@ internal sealed class SessionAdminMiddleware(
             }
         }
 
-        return false;
+        // The identity's AuthenticationType is not enough: the cookie handler hands back the
+        // principal exactly as the sign-in scheme stored it, and for an OIDC login that identity
+        // carries the IdP handler's type, not "Cookies". Ask the cookie scheme itself whether
+        // this request authenticates through the session cookie.
+        var schemes = context.RequestServices.GetService<IAuthenticationSchemeProvider>();
+        if (schemes is null || await schemes.GetSchemeAsync(CookieAuthenticationDefaults.AuthenticationScheme) is null)
+        {
+            return false;
+        }
+
+        return (await context.AuthenticateAsync(CookieAuthenticationDefaults.AuthenticationScheme)).Succeeded;
     }
 
     private static string GetCallerSubject(ClaimsPrincipal user)
@@ -233,7 +318,27 @@ internal sealed class SessionAdminMiddleware(
 
         var admin = GetCallerSubject(context.User);
         logger.AdminListingSessionsForEmail(admin, email);
-        var sessions = await sessionManagement.GetSessionsByEmailAsync(email, context.RequestAborted);
+        IReadOnlyList<SessionInfo> sessions;
+        try
+        {
+            // The public listing answers a cache failure with an empty list. Passed on as
+            // "sessionCount: 0" that tells an admin who is looking at a compromised account that
+            // there is nothing to terminate. Porta's own service can tell the two apart; a
+            // replacement that cannot is listed as before.
+            sessions = sessionManagement is ISessionLookup lookup
+                ? await lookup.FindSessionsByEmailAsync(email, context.RequestAborted)
+                : await sessionManagement.GetSessionsByEmailAsync(email, context.RequestAborted);
+        }
+        catch (SessionLookupFailedException)
+        {
+            // The cause is logged by the session service.
+            logger.AdminSessionListingFailed(admin, email);
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            await context.Response.WriteAsJsonAsync(
+                new { email, error = "The sessions could not be looked up. Try again." },
+                context.RequestAborted);
+            return;
+        }
 
         await context.Response.WriteAsJsonAsync(new
         {
@@ -267,17 +372,41 @@ internal sealed class SessionAdminMiddleware(
 
         var admin = GetCallerSubject(context.User);
         logger.AdminTerminatingSessionsByEmail(admin, email, revokeTokens);
-        var terminatedCount = await sessionManagement.TerminateSessionsByEmailAsync(email, revokeTokens, context.RequestAborted, reason: "admin");
+        SessionsTerminationResult result;
+        try
+        {
+            result = await sessionManagement.TerminateSessionsByEmailAsync(email, revokeTokens, context.RequestAborted, reason: "admin");
+        }
+        catch (SessionTerminationFailedException ex)
+        {
+            // "0 terminated" would read as "this user had no sessions"; say that it did not work.
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            await context.Response.WriteAsJsonAsync(new { success = false, email, error = ex.Message }, context.RequestAborted);
+            return;
+        }
 
-        logger.AdminSessionsTerminated(admin, terminatedCount, email);
+        logger.AdminSessionsTerminated(admin, result.TerminatedCount, email);
         await context.Response.WriteAsJsonAsync(new
         {
             success = true,
             email,
-            terminatedCount,
-            tokensRevoked = revokeTokens
+            terminatedCount = result.TerminatedCount,
+            // What happened, not what was asked for: the sessions are gone either way, but a
+            // refresh token the IdP did not revoke is still good there. True only when a token
+            // was revoked and none was left behind - as for a single session, where "nothing to
+            // revoke" is not "revoked" either.
+            tokensRevoked = result.TokensRevoked > 0 && result.TokenRevocationFailures == 0,
+            tokenRevocationFailures = result.TokenRevocationFailures
         }, context.RequestAborted);
     }
+
+    private static string TokenRevocationName(SessionTokenRevocation outcome) => outcome switch
+    {
+        SessionTokenRevocation.Revoked => "revoked",
+        SessionTokenRevocation.Failed => "failed",
+        SessionTokenRevocation.NothingToRevoke => "nothing_to_revoke",
+        _ => "not_requested",
+    };
 
     private async Task HandleTerminateSessionAsync(HttpContext context, ISessionManagementService sessionManagement, string sessionId)
     {
@@ -286,23 +415,29 @@ internal sealed class SessionAdminMiddleware(
         var admin = GetCallerSubject(context.User);
         var redactedSessionId = LogRedaction.RedactSessionId(sessionId);
         logger.AdminTerminatingSession(admin, redactedSessionId, revokeTokens);
-        var success = await sessionManagement.TerminateSessionAsync(sessionId, revokeTokens, context.RequestAborted, reason: "admin");
+        var result = await sessionManagement.TerminateSessionAsync(sessionId, revokeTokens, context.RequestAborted, reason: "admin");
 
-        if (success)
+        if (result.Terminated)
         {
             logger.AdminSessionTerminated(admin, redactedSessionId);
             await context.Response.WriteAsJsonAsync(new
             {
                 success = true,
                 sessionId,
-                tokensRevoked = revokeTokens
+                // What happened, not what was asked for.
+                tokensRevoked = result.TokenRevocation == SessionTokenRevocation.Revoked,
+                tokenRevocation = TokenRevocationName(result.TokenRevocation)
             }, context.RequestAborted);
         }
         else
         {
-            logger.SessionNotFound(redactedSessionId);
-            context.Response.StatusCode = 404;
-            await context.Response.WriteAsJsonAsync(new { error = "Session not found" }, context.RequestAborted);
+            // false means the teardown failed (an unknown id is a success: there is nothing left
+            // to terminate). "Not found" would tell the admin the session is gone while it may
+            // still be alive; the failure itself is logged by the session service.
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            await context.Response.WriteAsJsonAsync(
+                new { success = false, sessionId, error = "The session could not be terminated. Try again." },
+                context.RequestAborted);
         }
     }
 
@@ -430,4 +565,13 @@ internal static partial class SessionAdminMiddlewareLogging
     public static partial void AntiforgeryValidationFailed(
         this ILogger logger,
         string reason);
+
+    [LoggerMessage(
+        EventId = 9812,
+        Level = LogLevel.Warning,
+        Message = "Session admin: the sessions of {Email} could not be looked up for {Admin}; answered 503")]
+    public static partial void AdminSessionListingFailed(
+        this ILogger logger,
+        string admin,
+        string email);
 }

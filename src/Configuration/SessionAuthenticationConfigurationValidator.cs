@@ -1,12 +1,12 @@
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Options;
 
 namespace b17s.Porta.Configuration;
 
 /// <summary>
-/// Validates <see cref="SessionAuthenticationConfiguration"/> (and its
-/// <see cref="OidcAuthOptions"/> subclass) at startup so a misconfigured BFF
-/// fails on boot instead of on the first OIDC redirect, where the error
-/// surface is just an opaque IdP-side complaint.
+/// Validates <see cref="SessionAuthenticationConfiguration"/> at startup so a
+/// misconfigured BFF fails on boot instead of on the first OIDC redirect, where
+/// the error surface is just an opaque IdP-side complaint.
 ///
 /// Wired in <see cref="b17s.Porta.Extensions.AuthenticationServiceExtensions"/>
 /// via <c>AddSingleton&lt;IValidateOptions&lt;SessionAuthenticationConfiguration&gt;&gt;</c>;
@@ -20,6 +20,19 @@ internal sealed class SessionAuthenticationConfigurationValidator
     public ValidateOptionsResult Validate(string? name, SessionAuthenticationConfiguration options)
     {
         var errors = new List<string>();
+
+        // Scope null falls back to the default; any other value is sent as written. Without
+        // `openid` the request is plain OAuth: the IdP returns no ID token and the OpenID Connect
+        // handler fails every sign-in, while the application starts without a complaint.
+        // Compared case-insensitively so that a value some IdP may have accepted is not refused.
+        if (options.Scope is not null
+            && !options.Scope.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                .Contains("openid", StringComparer.OrdinalIgnoreCase))
+        {
+            errors.Add(
+                $"SessionAuthentication.Scope must contain 'openid' (scopes are separated by spaces). " +
+                $"Got: '{options.Scope}'. Without it the IdP issues no ID token and every sign-in fails.");
+        }
 
         // Authority is treated opaquely: the configured value is what we send to the IdP and
         // compare byte-for-byte against the iss claim (RFC 7519). We do not normalise the
@@ -84,8 +97,8 @@ internal sealed class SessionAuthenticationConfigurationValidator
             // see both "invalid value" and "incompatible combination" errors at once.
             if (IsValidSameSite(options.Cookie.SameSite)
                 && IsValidSecurePolicy(options.Cookie.SecurePolicy)
-                && string.Equals(options.Cookie.SameSite, "None", StringComparison.Ordinal)
-                && !string.Equals(options.Cookie.SecurePolicy, "Always", StringComparison.Ordinal))
+                && options.Cookie.SameSite == SameSiteMode.None
+                && options.Cookie.SecurePolicy != CookieSecurePolicy.Always)
             {
                 errors.Add(
                     "SessionAuthentication.Cookie.SameSite='None' requires " +
@@ -121,6 +134,21 @@ internal sealed class SessionAuthenticationConfigurationValidator
             }
         }
 
+        if (options.SignInFailure is null)
+        {
+            errors.Add("SessionAuthentication.SignInFailure must be set.");
+        }
+        else if (options.SignInFailure.ErrorPath is { } errorPath
+            && (!Middleware.RedirectUriValidation.IsSafeRelativeUri(errorPath)
+                || errorPath.Any(static c => c is < (char)0x21 or > (char)0x7E)))
+        {
+            // Printable ASCII only: the path is written to a Location header as-is, and the
+            // server rejects any other character there - at the moment a sign-in has just failed.
+            errors.Add(
+                "SessionAuthentication.SignInFailure.ErrorPath must be a local absolute path beginning with one '/' " +
+                "and consist of printable ASCII characters only (percent-encode anything else).");
+        }
+
         // KeyManagementOptions.NewKeyLifetime rejects lifetimes under one week, but only
         // when the value is applied - deep inside Data Protection key management on the
         // first protect/unprotect. Surface it here instead, where the message can point
@@ -137,8 +165,48 @@ internal sealed class SessionAuthenticationConfigurationValidator
                 "requires a new-key lifetime of at least one week.");
         }
 
-        if (options.Resilience is not null)
+        if (string.IsNullOrWhiteSpace(options.CookieName))
         {
+            errors.Add("SessionAuthentication.CookieName is required.");
+        }
+
+        if (options.SessionKeys is null)
+        {
+            errors.Add("SessionAuthentication.SessionKeys must be set.");
+        }
+
+        // The OIDC handler refuses an http authority unless RequireHttpsMetadata is off, but only
+        // when its options are first built - at the first request that touches the scheme.
+        if (options.RequireHttpsMetadata
+            && Uri.TryCreate(options.Authority, UriKind.Absolute, out var httpAuthority)
+            && httpAuthority.Scheme == Uri.UriSchemeHttp)
+        {
+            errors.Add(
+                "SessionAuthentication.Authority uses http while RequireHttpsMetadata is true. " +
+                "Use an https authority (or, for local development only, set RequireHttpsMetadata=false).");
+        }
+
+        if (options.Resilience is null)
+        {
+            errors.Add("SessionAuthentication.Resilience must be set.");
+        }
+        else
+        {
+            // The resilience pipeline validates this itself, but only when the token client is
+            // first built - on the first token call rather than at startup.
+            if (options.Resilience.EnableCircuitBreaker)
+            {
+                var breaker = options.Resilience;
+                if (breaker.RequestTimeoutSeconds > 0
+                    && breaker.CircuitBreakerSamplingDurationSeconds < breaker.RequestTimeoutSeconds * 2)
+                {
+                    errors.Add(
+                        $"SessionAuthentication.Resilience.CircuitBreakerSamplingDurationSeconds must be at least " +
+                        $"twice RequestTimeoutSeconds ({breaker.RequestTimeoutSeconds * 2}). " +
+                        $"Got: {breaker.CircuitBreakerSamplingDurationSeconds}.");
+                }
+            }
+
             if (options.Resilience.RequestTimeoutSeconds <= 0)
             {
                 errors.Add(
@@ -163,24 +231,10 @@ internal sealed class SessionAuthenticationConfigurationValidator
             : ValidateOptionsResult.Fail(errors);
     }
 
-    private static bool IsValidSecurePolicy(string value) =>
-        value is "Always" or "SameAsRequest" or "None";
+    private static bool IsValidSecurePolicy(CookieSecurePolicy value) =>
+        Enum.IsDefined(value);
 
-    private static bool IsValidSameSite(string value) =>
-        value is "Strict" or "Lax" or "None";
-}
-
-/// <summary>
-/// Mirror of <see cref="SessionAuthenticationConfigurationValidator"/> for the
-/// <see cref="OidcAuthOptions"/> subclass. Required because the options
-/// pipeline validates the exact bound type - a validator registered against
-/// the base does not run when consumers configure
-/// <c>IOptions&lt;OidcAuthOptions&gt;</c> directly.
-/// </summary>
-internal sealed class OidcAuthOptionsValidator : IValidateOptions<OidcAuthOptions>
-{
-    private readonly SessionAuthenticationConfigurationValidator _inner = new();
-
-    public ValidateOptionsResult Validate(string? name, OidcAuthOptions options)
-        => _inner.Validate(name, options);
+    // Unspecified omits the attribute and leaves the policy to the browser default.
+    private static bool IsValidSameSite(SameSiteMode value) =>
+        value is SameSiteMode.Strict or SameSiteMode.Lax or SameSiteMode.None;
 }

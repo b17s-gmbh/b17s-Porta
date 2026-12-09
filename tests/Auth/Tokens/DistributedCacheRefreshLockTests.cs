@@ -8,6 +8,18 @@ namespace b17s.Porta.Tests.Auth.Tokens;
 
 public class DistributedCacheRefreshLockTests
 {
+    [Theory]
+    [InlineData(null, 30)]   // not configured
+    [InlineData(3.0, 30)]    // short timeouts keep the floor
+    [InlineData(5.0, 40)]
+    [InlineData(10.0, 70)]   // default: metadata + JWKS + grant at 2 x 10 s each, plus 10 s
+    [InlineData(40.0, 250)]  // a refresh that may take 240 s is covered
+    public void LockTtl_OutlivesTheLongestRefresh(double? requestTimeoutSeconds, int expectedSeconds)
+    {
+        // A lock that lapses mid-refresh lets a second replica spend the same refresh token.
+        Assert.Equal(TimeSpan.FromSeconds(expectedSeconds), DistributedCacheRefreshLock.LockTtlFor(requestTimeoutSeconds));
+    }
+
     [Fact]
     public async Task AcquireAsync_OnEmptyCache_ReturnsAcquiredHandle()
     {
@@ -77,7 +89,7 @@ public class DistributedCacheRefreshLockTests
         Assert.True(first.Acquired);
 
         // Forcibly evict the cache entry, simulating TTL expiry mid-flight.
-        await cache.RemoveAsync("porta:refresh-lock:user-1", TestContext.Current.CancellationToken);
+        await cache.RemoveAsync("user-1", TestContext.Current.CancellationToken);
 
         var second = await sut.AcquireAsync("user-1", TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
         Assert.True(second.Acquired);
@@ -85,10 +97,24 @@ public class DistributedCacheRefreshLockTests
         // First disposer must NOT clear the second holder's slot.
         await first.DisposeAsync();
 
-        var raw = await cache.GetAsync("porta:refresh-lock:user-1", TestContext.Current.CancellationToken);
+        var raw = await cache.GetAsync("user-1", TestContext.Current.CancellationToken);
         Assert.NotNull(raw);
 
         await second.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task LockEntry_IsStoredUnderTheKeyAsGiven_InsideTheCallersNamespace()
+    {
+        // Callers build the key under SessionKeys.Prefix; a prefix of the lock's own would put
+        // the entry outside that namespace (cache ACLs and key scans scoped to "admin:*").
+        var cache = new InMemoryDistributedCache();
+        var sut = new DistributedCacheRefreshLock(cache);
+
+        await using var handle = await sut.AcquireAsync("admin:token_refresh_lock:x", TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+
+        Assert.True(handle.Acquired);
+        Assert.NotNull(await cache.GetAsync("admin:token_refresh_lock:x", TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -142,8 +168,32 @@ public class DistributedCacheRefreshLockTests
             () => sut.AcquireAsync("user-1", TimeSpan.FromSeconds(1), cts.Token));
 
         cache.OnAccess = null;
-        var raw = await cache.GetAsync("porta:refresh-lock:user-1", TestContext.Current.CancellationToken);
+        var raw = await cache.GetAsync("user-1", TestContext.Current.CancellationToken);
         Assert.Null(raw);
+    }
+
+    [Fact]
+    public async Task AcquireAsync_CacheFaultBetweenSetAndVerify_ReleasesOrphanedLock()
+    {
+        // One transient cache error after the SET landed. Reported as not acquired - and the
+        // entry must go, or nobody can refresh this user's token for the full lock TTL.
+        var cache = new InMemoryDistributedCache();
+        var sut = new DistributedCacheRefreshLock(cache);
+        var accesses = 0;
+        cache.OnAccess = () =>
+        {
+            // Access 1: existence GET. Access 2: SET. Access 3: verify GET -> fault.
+            if (++accesses == 3)
+            {
+                throw new InvalidOperationException("transient cache timeout");
+            }
+        };
+
+        var handle = await sut.AcquireAsync("user-1", TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+
+        Assert.False(handle.Acquired);
+        cache.OnAccess = null;
+        Assert.Null(await cache.GetAsync("user-1", TestContext.Current.CancellationToken));
     }
 
     // TTL expiry semantics: the 30s lock TTL bounds how long a crashed acquirer
@@ -204,7 +254,7 @@ public class DistributedCacheRefreshLockTests
 
         await stale.DisposeAsync();
 
-        var raw = await cache.GetAsync("porta:refresh-lock:user-1", TestContext.Current.CancellationToken);
+        var raw = await cache.GetAsync("user-1", TestContext.Current.CancellationToken);
         Assert.NotNull(raw);
 
         await current.DisposeAsync();

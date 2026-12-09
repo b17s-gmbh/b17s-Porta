@@ -7,6 +7,109 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0-rc.1] - 2026-12-09
+### Breaking Change
+- [Migration guide 0.6 → 0.7](docs/migration-0.7.md)
+- Removed `AddPortaOidcAuth` (both overloads) → `AddPortaAuthentication`
+- Removed `OidcAuthOptions` → `SessionAuthenticationConfiguration`
+- Removed `OidcAuth` config section default → `SessionAuthentication`
+- Removed `SessionAuthentication.TokenExchangeStrategy`
+- `SessionAuthentication.Cookie.SameSite`: `string` → `SameSiteMode`
+- `SessionAuthentication.Cookie.SecurePolicy`: `string` → `CookieSecurePolicy`
+- `SessionAuthentication.Cookie.SameSite` default: `Strict` → `Lax`
+- `SessionAuthentication.DataProtection.KeyLifetimeDays`: `int` → `int?`, default unset
+- `ISessionManagementService.TerminateSessionAsync`: `bool` → `SessionTerminationResult`
+- `TerminateSessionsByEmailAsync`: `int` → `SessionsTerminationResult`
+- `TerminateSessionsBySubjectAsync`: `int` → `SessionsTerminationResult`
+- `ReferenceTokenAuth.MaxCacheDuration` default: 1 hour → 5 minutes
+- `WithRetries`: `POST`, `PATCH` not retried unless `retryNonIdempotent: true`
+- `WithGraphQLCache(...)` on a leg without `WithGraphQL(...)`: startup error
+- Telemetry names: `bff.*` → `porta.*` ([details](docs/migration-0.7.md#5-telemetry-names-bff--porta))
+- Removed `bff.sessions.active`
+- Log event ids `14405`, `14406`, `14700` renumbered ([details](docs/migration-0.7.md#10-log-events))
+- Sessions of 0.6 end with the upgrade, no rolling upgrade ([details](docs/migration-0.7.md#6-existing-sessions-end-with-the-upgrade))
+- Stricter startup checks ([details](docs/migration-0.7.md#refused-at-startup))
+- Sessions, sign-in, logout, session admin: behavior and responses ([details](docs/migration-0.7.md#sessions-sign-in-and-logout))
+- Tokens and IdP calls: behavior ([details](docs/migration-0.7.md#tokens-and-idp-calls))
+- Backend calls and typed endpoints: behavior and responses ([details](docs/migration-0.7.md#backend-calls-and-typed-endpoints))
+- Raw forward: header filtering, body handling ([details](docs/migration-0.7.md#raw-forward))
+- Data Protection, telemetry, health check: behavior ([details](docs/migration-0.7.md#configuration-telemetry-and-health))
+### Deprecated
+- `AddOidcEndpoints` → `AddPortaOidcEndpoints`
+- `AddReferenceTokenAuthentication` → `AddPortaReferenceTokenAuthentication`
+- `AddReferenceTokenService` → `AddPortaReferenceTokenService`
+- `AddTransformer` → `AddPortaTransformer`
+- `AddTransformerTypes` → `AddPortaTransformerTypes`
+- `AddRawForwardTransformer` → `AddPortaRawForwardTransformer`
+- `MapPassThrough<T>().ToGraphQL(url)` → `ToGraphQL(url, query, dataPath)`
+### Changed
+- Rejected sign-in callbacks: restart, redirect or 400 instead of 500 ([details](docs/migration-0.7.md#7-sign-in-failures-are-answered-by-porta))
+### Added
+- `net11.0` target with 11.x dependencies (EF Core 11)
+- `SessionAuthentication.SignInFailure.RestartOnCorrelationFailure` (default `true`)
+- `SessionAuthentication.SignInFailure.ErrorPath`: error page for terminal sign-in failures
+- [Sign-in failures docs](docs/oidc.md#sign-in-failures)
+- `PortaCore.IncludeExceptionMessagesInTraces` (default `false`)
+- `AddPortaInstrumentation()` on `TracerProviderBuilder`, `MeterProviderBuilder`
+- `AcknowledgeHttpIdpMetadata(reason)`
+- `AcknowledgeDisabledJwtIssuerValidation(reason)`
+- `porta.auth.signin_failures` counter (tags `reason`, `outcome`)
+- `superseded` reason on `porta.session.invalidated`
+- `session_terminated` reason on `porta.token.refresh_failures`
+- New log events ([details](docs/migration-0.7.md#10-log-events))
+- `SessionTerminationResult`
+- `SessionsTerminationResult`
+- `SessionTokenRevocation`
+- `SessionTerminationFailedException`
+- Session admin response fields `tokenRevocation`, `tokenRevocationFailures`
+- `TicketStoreOptions.KeyNamespace`
+- `IAccessTokenRefreshService.ForceRefreshTokensAsync`
+- `ITokenRefreshService.RefreshWithScopeAsync`
+- `AccessTokenResult.Fallback`
+- `AccessTokenResult.IsFallback`
+- `email_verified` claim mapped from UserInfo
+- Claims renamed by the JWT handlers also listed under their token name (`sub`, `role`, `email`)
+- `BackendAuthPolicies.Normalize`
+- `WithRetries(n, retryNonIdempotent: true)`
+- `BackendRequest.RetryNonIdempotent`
+- `NamedBackendEndpoint.RetryNonIdempotent`
+- `WithGraphQL(query, dataPath, variables, operationName)` on aggregation legs
+- `ToGraphQL(url, query, dataPath, variables, operationName)` on `MapPassThrough`
+- `AllowForwardingQueryParameters(...)` on `MapTransformer`, `MapPassThrough`
+- `ForwardNoQueryParameters()` on `MapTransformer`, `MapPassThrough`
+- `StripClientHeaders(...)` on `MapRawForward`
+- `RawForwardHeaderPassThrough.StrippedClientHeaders`
+- `OidcBackChannelLogoutOptions.TerminateAllSessionsOfSubject`
+- Startup warnings: `UsePkce = false`, `JwtBearerAuthOptions.ValidateAudience = false`
+### Fixed
+- Session fixation: sign-in stored under the ticket key of an auth cookie already in the browser
+- Cookie of a logged-out or terminated session valid again after the next sign-in in the same IdP session
+- Session ticket copied to another cache key accepted under that key
+- Session still usable after a logout the browser aborted
+- Session admin antiforgery check skipped for OIDC sessions
+- Open redirect through backslash or control characters in redirect targets
+- `sign-return-url` accepting any host that matches the request `Host` header
+- Client secret, authorization code, refresh token re-sent to the target of an IdP redirect
+- Exchanged API tokens served to the next user on the same browser session
+- Service credentials sent to a caller-chosen host through a host placeholder in the backend URL
+- Trusted-host pattern ending in a wildcard satisfied by userinfo (`http://svc-a@attacker/`)
+- Backend cookies shared between users through the backend HTTP clients
+- `BasicAuth`, `ApiKey` backend calls sent without credentials when none were configured
+- `BearerToken` backend call sent without credentials when no access token was available
+- Raw forward appending a transformer-set header to the value the client sent
+- `[RequireBasicAuth]` endpoints served unauthenticated without `UseBasicAuth()`
+- `TransformerContext.UserId`, `GetClaim("sub")`, `GetClaims("role")` empty for session and JWT bearer users
+- Refresh grant retried by the token client
+- GraphQL error response cached by `WithGraphQLCache`
+- Further session, logout, session admin fixes ([details](docs/migration-0.7.md#sessions-sign-in-and-logout))
+- Further token and IdP fixes ([details](docs/migration-0.7.md#tokens-and-idp-calls))
+- Further backend call and endpoint fixes ([details](docs/migration-0.7.md#backend-calls-and-typed-endpoints))
+- Further raw forward fixes ([details](docs/migration-0.7.md#raw-forward))
+- Further startup check fixes ([details](docs/migration-0.7.md#refused-at-startup))
+- Further Data Protection, telemetry, health check fixes ([details](docs/migration-0.7.md#configuration-telemetry-and-health))
+### Updated
+- Nuget dependencies
+
 ## [0.6.0] - 2026-09-30
 ### Breaking Change
 - Implementation types are now `internal`; use their public interfaces or the registration extension methods instead:

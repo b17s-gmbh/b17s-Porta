@@ -41,10 +41,9 @@ public class ProductTransformer : TransformerBase<ProductDto>
 
         if (!result.IsSuccess)
         {
-            // Surfaces the GraphQL-mapped status (404, 401, 403, ...) verbatim. Use this rather
-            // than WriteBackendErrorResponseAsync for GraphQL results: an application-level auth
-            // error (UNAUTHENTICATED/FORBIDDEN over HTTP 200) is the user's, and must reach the
-            // client as 401/403 instead of the 502 the backend writer applies.
+            // Sends the GraphQL-mapped status (404, 401, 403, ...) and result.Error. An
+            // application-level auth error (UNAUTHENTICATED/FORBIDDEN over HTTP 200) is the
+            // user's, and reaches the client as 401/403.
             await WriteGraphQLErrorResponseAsync(context, result);
             return default!;
         }
@@ -110,6 +109,13 @@ GraphQL returns HTTP 200 even with errors. The library handles this:
 > already neutralized to 502 before it reaches your transformer — even when the backend attaches a
 > GraphQL `errors` envelope to that 401/403 response (a custom `IBackendErrorMapper` that passes
 > the status through re-enables the envelope's code → status mapping).
+
+### GraphQL legs in an aggregation
+
+In an `AggregatingTransformer`, declare the leg with `WithGraphQL(query, dataPath, variables,
+operationName)` rather than `WithBody(...)`; it then gets the same handling as `CallGraphQLAsync`
+(data path extraction, `errors` → failed leg). See
+[Caching](caching.md#graphql-query-legs-withgraphql--withgraphqlcache).
 
 ## Parallel GraphQL Queries
 

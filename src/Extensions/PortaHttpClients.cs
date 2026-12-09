@@ -28,8 +28,8 @@ public static class PortaHttpClients
     public const string Token = "Porta.TokenClient";
 
     /// <summary>
-    /// RFC 7662 token introspection for reference tokens (registered by <c>AddReferenceTokenAuthentication</c>,
-    /// <c>AddPortaReferenceTokenScheme</c> and <c>AddReferenceTokenService</c>).
+    /// RFC 7662 token introspection for reference tokens (registered by <c>AddPortaReferenceTokenAuthentication</c>,
+    /// <c>AddPortaReferenceTokenScheme</c> and <c>AddPortaReferenceTokenService</c>).
     /// </summary>
     public const string ReferenceTokenIntrospection = "ReferenceTokenIntrospection";
 }

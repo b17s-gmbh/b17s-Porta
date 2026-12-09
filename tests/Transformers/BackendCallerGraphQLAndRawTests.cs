@@ -154,7 +154,8 @@ public sealed class BackendCallerGraphQLAndRawTests
 
         Assert.False(result.IsSuccess);
         Assert.Equal(BackendErrorType.InvalidResponse, result.ErrorType);
-        Assert.Contains("Invalid GraphQL response format", result.Error);
+        Assert.Equal("Invalid GraphQL response format", result.Error);
+        Assert.Equal(502, result.MappedStatusCode);
     }
 
     [Fact]
@@ -582,6 +583,25 @@ public sealed class BackendCallerGraphQLAndRawTests
 
         Assert.False(result.IsSuccess);
         Assert.Equal(BackendErrorType.InvalidResponse, result.ErrorType);
+
+        // The backend answered 200. Carrying that status on the failure made pass-through
+        // endpoints answer "200" with an error body; parser detail can name internal types.
+        Assert.Equal(502, result.StatusCode);
+        Assert.Equal("Backend returned a response that could not be read", result.Error);
+    }
+
+    [Fact]
+    public async Task Call_JsonBodyWithByteOrderMark_IsDeserialized()
+    {
+        // The bounded reader used to keep the BOM as U+FEFF, which the JSON parser rejects.
+        var handler = new StubHandler(HttpStatusCode.OK, "﻿{\"id\":7}", "application/json");
+        var caller = CreateCaller(handler);
+
+        var request = new BackendRequest { Method = "GET", Url = "https://backend.test/x" };
+        var result = await caller.CallAsync<System.Text.Json.JsonElement>(request, TestContext.Current.CancellationToken);
+
+        Assert.True(result.IsSuccess, result.Error);
+        Assert.Equal(7, result.Value.GetProperty("id").GetInt32());
     }
 
     [Fact]
@@ -817,12 +837,12 @@ public sealed class BackendCallerGraphQLAndRawTests
 
         var span = Assert.Single(stopped, s =>
             (s.GetTagItem(PortaActivitySource.Tags.HttpUrl)?.ToString() ?? "").Contains("backend.test/users"));
-        // Fixed category activity name - the backend identity lives on the bff.backend.service tag,
+        // Fixed category activity name - the backend identity lives on the porta.backend.service tag,
         // never baked into the span name (which would explode trace cardinality per backend host).
         Assert.Equal(PortaActivitySource.Activities.BackendCall, span.OperationName);
         Assert.Equal("backend.test", span.GetTagItem(PortaActivitySource.Tags.BackendService));
         Assert.Equal(ActivityStatusCode.Ok, span.Status);
-        Assert.Equal(false, span.GetTagItem("bff.backend.refresh_retry"));
+        Assert.Equal(false, span.GetTagItem("porta.backend.refresh_retry"));
         var taggedUrl = span.GetTagItem(PortaActivitySource.Tags.HttpUrl)?.ToString() ?? "";
         Assert.DoesNotContain("token=secret", taggedUrl);
         Assert.Contains("https://backend.test/users", taggedUrl);

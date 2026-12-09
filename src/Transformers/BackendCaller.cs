@@ -51,7 +51,7 @@ internal sealed class BackendCaller(
 
     // Refresh-on-401 serialisation, scoped to this request (BackendCaller is scoped).
     // SemaphoreSlim - not System.Threading.Lock - because the guarded section is async
-    // (ForceRefreshAsync does IdP HTTP + cookie SignInAsync) and Lock cannot be held across await.
+    // (ForceRefreshTokensAsync does IdP HTTP + cookie SignInAsync) and Lock cannot be held across await.
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private string? _rotatedToken;
     private string? _consumedStaleToken;
@@ -68,6 +68,15 @@ internal sealed class BackendCaller(
     /// </summary>
     internal static readonly HttpRequestOptionsKey<int> RetryBudgetOption = new("Porta.RetryBudget");
 
+    /// <summary>
+    /// Per-request opt-in to retrying non-idempotent methods (<c>WithRetries(n, retryNonIdempotent: true)</c>).
+    /// Absent, the retry pipeline leaves <c>POST</c>/<c>PATCH</c> alone (see <c>ConfigureBackendResilience</c>).
+    /// </summary>
+    internal static readonly HttpRequestOptionsKey<bool> RetryNonIdempotentOption = new("Porta.RetryNonIdempotent");
+
+    /// <summary>Per-request attempt timeout for the retry client (see <c>ConfigureBackendResilience</c>).</summary>
+    internal static readonly HttpRequestOptionsKey<TimeSpan> AttemptTimeoutOption = new("Porta.AttemptTimeout");
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -75,7 +84,17 @@ internal sealed class BackendCaller(
     };
 
     private readonly int _maxBodyLogLength = coreOptions.Value.MaxBodyLogLength;
-    private readonly long _maxBackendResponseBytes = coreOptions.Value.MaxBackendResponseBytes;
+    // MaxBackendResponseBytes as the bounded reader applies it. No cap configured (non-positive),
+    // or one above what a byte buffer can hold, leaves the buffer's own limit as the cap. Both go
+    // through the same read and decode, so an unknown or refused charset is handled the same with
+    // and without a cap (the framework's ReadAsStringAsync, used before for "no cap", throws for
+    // both - a 500), and a cap near long.MaxValue never reaches the reader's "+ 1", which
+    // overflowed to a negative buffer size.
+    private readonly long _responseReadLimit =
+        coreOptions.Value.MaxBackendResponseBytes <= 0 || coreOptions.Value.MaxBackendResponseBytes > Array.MaxLength
+            ? Array.MaxLength
+            : coreOptions.Value.MaxBackendResponseBytes;
+    private readonly TimeSpan _defaultTimeout = coreOptions.Value.DefaultTimeout;
     private readonly bool _refreshOn401Enabled = coreOptions.Value.RefreshBackendTokenOn401;
 
     // Telemetry is opt-out via PortaCoreOptions.EnableTelemetry (default on). When disabled we skip
@@ -87,6 +106,7 @@ internal sealed class BackendCaller(
     // the outbound HttpClient, so external/host-level traces (and the reverse proxy's spans) are
     // never dropped just because Porta's own instrumentation is off.
     private readonly bool _enableTelemetry = coreOptions.Value.EnableTelemetry;
+    private readonly bool _includeExceptionMessagesInTraces = coreOptions.Value.IncludeExceptionMessagesInTraces;
 
     // Null when telemetry is disabled so the metrics?.Record... call sites below become no-ops
     // without sprinkling EnableTelemetry checks through every recording path.
@@ -98,29 +118,58 @@ internal sealed class BackendCaller(
     /// when the body is too large to deserialize safely; the caller MUST treat
     /// that as a backend error rather than continuing with a partial body.
     /// </summary>
-    private async Task<string?> ReadBoundedResponseStringAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    private async Task<(string? Content, bool TimedOut)> ReadBoundedResponseStringAsync(
+        HttpResponseMessage response, TimeSpan? requestTimeout, CancellationToken cancellationToken)
     {
-        if (_maxBackendResponseBytes <= 0)
+        // The request timeout (HttpClient.Timeout, the resilience attempt timeout) stops applying
+        // once the response headers arrive, because the call is sent with ResponseHeadersRead. A
+        // backend that then stalls or drips the body would hold the request until the client gives
+        // up, so the body read gets the same budget again.
+        // Use the charset advertised by the backend if any; default to UTF-8.
+        var charset = response.Content.Headers.ContentType?.CharSet;
+        Encoding encoding;
+        try
         {
-            return await response.Content.ReadAsStringAsync(cancellationToken);
+            encoding = string.IsNullOrEmpty(charset) ? Encoding.UTF8 : Encoding.GetEncoding(charset.Trim('"'));
         }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+        {
+            encoding = Encoding.UTF8;
+        }
+
+        using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        readTimeout.CancelAfter(requestTimeout ?? _defaultTimeout);
+        try
+        {
+            return (await ReadBoundedResponseStringCoreAsync(response, encoding, readTimeout.Token), false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return (null, true);
+        }
+    }
+
+    private async Task<string?> ReadBoundedResponseStringCoreAsync(
+        HttpResponseMessage response, Encoding encoding, CancellationToken cancellationToken)
+    {
+        var maxBytes = _responseReadLimit;
 
         // Reject responses whose advertised Content-Length already exceeds the cap.
         var contentLength = response.Content.Headers.ContentLength;
-        if (contentLength.HasValue && contentLength.Value > _maxBackendResponseBytes)
+        if (contentLength.HasValue && contentLength.Value > maxBytes)
         {
             return null;
         }
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         // Read at most maxBytes + 1: if we still have unread data after that, the body is too large.
-        var maxBytes = _maxBackendResponseBytes;
-        var buffer = new byte[Math.Min(81920, maxBytes + 1)];
+        var readLimit = maxBytes + 1;
+        var buffer = new byte[Math.Min(81920, readLimit)];
         using var memory = new MemoryStream();
         long total = 0;
         while (true)
         {
-            var toRead = (int)Math.Min(buffer.Length, (maxBytes + 1) - total);
+            var toRead = (int)Math.Min(buffer.Length, readLimit - total);
             if (toRead <= 0)
             {
                 break;
@@ -138,18 +187,11 @@ internal sealed class BackendCaller(
             memory.Write(buffer, 0, read);
         }
 
-        // Use the charset advertised by the backend if any; default to UTF-8.
-        var charset = response.Content.Headers.ContentType?.CharSet;
-        Encoding encoding;
-        try
-        {
-            encoding = string.IsNullOrEmpty(charset) ? Encoding.UTF8 : Encoding.GetEncoding(charset.Trim('"'));
-        }
-        catch (ArgumentException)
-        {
-            encoding = Encoding.UTF8;
-        }
-        return encoding.GetString(memory.GetBuffer(), 0, (int)memory.Length);
+        // Through a StreamReader so a byte-order mark is consumed (and, without a charset, used to
+        // pick the encoding). GetString would keep it as U+FEFF, which the JSON parser rejects.
+        memory.Position = 0;
+        using var reader = new StreamReader(memory, encoding, detectEncodingFromByteOrderMarks: true);
+        return await reader.ReadToEndAsync(cancellationToken);
     }
 
     /// <summary>
@@ -291,12 +333,17 @@ internal sealed class BackendCaller(
         var logUrl = SanitizeUrl(request.Url);
 
         // Read response content with a size cap. A multi-GB GraphQL response would otherwise OOM the BFF.
-        var content = await ReadBoundedResponseStringAsync(response, cancellationToken);
+        var (content, readTimedOut) = await ReadBoundedResponseStringAsync(response, request.Timeout, cancellationToken);
+        if (readTimedOut)
+        {
+            return GraphQLResult<TResponse>.FromBackendError(504, "Request timed out", BackendErrorType.Timeout);
+        }
+
         if (content == null)
         {
-            logger.BackendResponseTooLarge(logUrl, statusCode, _maxBackendResponseBytes);
+            logger.BackendResponseTooLarge(logUrl, statusCode, _responseReadLimit);
             return GraphQLResult<TResponse>.FromBackendError(
-                statusCode,
+                InvalidResponseStatus,
                 "Backend response exceeds maximum allowed size",
                 BackendErrorType.InvalidResponse);
         }
@@ -380,7 +427,7 @@ internal sealed class BackendCaller(
         if (string.IsNullOrWhiteSpace(content))
         {
             return GraphQLResult<TResponse>.FromBackendError(
-                statusCode,
+                InvalidResponseStatus,
                 "Empty response from GraphQL backend",
                 BackendErrorType.InvalidResponse);
         }
@@ -388,15 +435,15 @@ internal sealed class BackendCaller(
         if (parseError != null)
         {
             return GraphQLResult<TResponse>.FromBackendError(
-                statusCode,
-                $"Invalid GraphQL response format: {parseError.Message}",
+                InvalidResponseStatus,
+                "Invalid GraphQL response format",
                 BackendErrorType.InvalidResponse);
         }
 
         if (graphqlResponse == null)
         {
             return GraphQLResult<TResponse>.FromBackendError(
-                statusCode,
+                InvalidResponseStatus,
                 "Null GraphQL response",
                 BackendErrorType.InvalidResponse);
         }
@@ -409,7 +456,22 @@ internal sealed class BackendCaller(
         }
 
         // Extract value at dataPath
-        var extractedData = graphqlResponse.Data.Value.ExtractPath<TResponse>(dataPath);
+        // A data shape that does not fit TResponse is a malformed backend response like any
+        // other; it must come back as a failure result, not escape as an exception.
+        TResponse? extractedData;
+        try
+        {
+            extractedData = graphqlResponse.Data.Value.ExtractPath<TResponse>(dataPath);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
+        {
+            logger.BackendDeserializationFailed(logUrl, statusCode, content.Length, ex);
+            return GraphQLResult<TResponse>.FromBackendError(
+                InvalidResponseStatus,
+                "Invalid GraphQL response format",
+                BackendErrorType.InvalidResponse);
+        }
+
         return GraphQLResult<TResponse>.Success(extractedData!, statusCode);
     }
 
@@ -435,143 +497,87 @@ internal sealed class BackendCaller(
         return RawBackendResult.Success(sendResult.Response!);
     }
 
-    private async Task<SendResult> SendRawRequestAsync(
+    private Task<SendResult> SendRawRequestAsync(
         BackendRequest request,
         Stream? bodyStream,
         string? contentType,
         CancellationToken cancellationToken)
     {
-        // Extract service name from URL for telemetry
-        var serviceName = ExtractServiceName(request.Url);
-        // Logs get the same query-stripped URL as spans - query strings can carry tokens/API keys.
-        var logUrl = SanitizeUrl(request.Url);
+        // A one-shot body stream cannot be re-sent: such a call goes out without the retry
+        // pipeline, where a retry would find the stream consumed and fail with a 500.
+        var replayable = bodyStream is null || bodyStream.CanSeek;
 
-        // Start telemetry activity for backend call (suppressed when telemetry is opted out; the
-        // ambient reverse-proxy/host trace context still flows to the backend - see _enableTelemetry).
-        // Fixed category activity name; the specific backend is carried on the
-        // bff.backend.service tag (set below) so span cardinality stays bounded.
-        using var activity = _enableTelemetry
-            ? PortaActivitySource.Source.StartActivity(
-                PortaActivitySource.Activities.BackendCall,
-                ActivityKind.Client)
-            : null;
+        // Raw forward does not participate in the refresh-on-401 retry path, so the captured
+        // access token is used as-is.
+        return SendCoreAsync(
+            request,
+            request.AccessToken,
+            forceFreshCredential: false,
+            useRetries: request.EnableRetries && replayable,
+            attemptTag: new("porta.raw_request", true),
+            createContent: () => bodyStream is null || contentType is null
+                ? null
+                : CreateStreamContent(bodyStream, contentType, request.ContentHeaders),
+            cancellationToken);
+    }
 
-        var stopwatch = Stopwatch.StartNew();
+    private static StreamContent CreateStreamContent(
+        Stream bodyStream, string contentType, IEnumerable<KeyValuePair<string, string>>? contentHeaders)
+    {
+        var content = new StreamContent(bodyStream);
 
-        activity?.SetTag(PortaActivitySource.Tags.Component, "backend");
-        activity?.SetTag(PortaActivitySource.Tags.BackendService, serviceName);
-        activity?.SetTag(PortaActivitySource.Tags.HttpMethod, request.Method);
-        activity?.SetTag(PortaActivitySource.Tags.HttpUrl, logUrl);
-        activity?.SetTag(PortaActivitySource.Tags.BackendProtocol, "http");
-        activity?.SetTag("bff.raw_request", true);
-
-        // Select the appropriate HttpClient based on retry settings
-        var clientName = request.EnableRetries ? PortaHttpClients.BackendWithRetries : PortaHttpClients.Backend;
-        var httpClient = httpClientFactory.CreateClient(clientName);
-
-        if (request.Timeout.HasValue)
+        // TryParse, not the MediaTypeHeaderValue(string) ctor: an inbound Content-Type routinely
+        // carries parameters (charset, multipart boundary), which the ctor rejects. Falling back
+        // to the raw value: a Content-Type this side cannot parse is for the backend to judge,
+        // not a reason to fail the request here with a 500.
+        if (System.Net.Http.Headers.MediaTypeHeaderValue.TryParse(contentType, out var parsedContentType))
         {
-            httpClient.Timeout = request.Timeout.Value;
+            content.Headers.ContentType = parsedContentType;
+        }
+        else
+        {
+            content.Headers.TryAddWithoutValidation("Content-Type", contentType);
         }
 
-        var httpRequest = new HttpRequestMessage(new HttpMethod(request.Method), request.Url);
-
-        // Thread the per-endpoint retry budget onto the request so the retry pipeline's ShouldHandle
-        // gate spends exactly WithRetries(n) attempts (clamped to the app-wide ceiling) instead of
-        // the global count. No-op on the non-retry client, which ignores the option.
-        if (request.EnableRetries)
+        // Preserve inbound entity headers the request-headers collection cannot carry
+        // (Content-Encoding, Content-Disposition, Content-Language, Content-Range, ...).
+        // Content-Type is set above. Content-Length is the one framing value taken over: the
+        // caller passes the length it knows the stream to have (raw forward: the inbound
+        // length the server validated), and the body is then sent with that length instead
+        // of chunked. Without it the framing is whatever the handler picks for a stream of
+        // unknown length. Transfer-Encoding is never carried.
+        foreach (var (key, value) in contentHeaders ?? [])
         {
-            httpRequest.Options.Set(RetryBudgetOption, request.MaxRetryAttempts);
-        }
-
-        // Add custom headers
-        if (request.Headers != null)
-        {
-            foreach (var (key, value) in request.Headers)
+            if (key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
             {
-                httpRequest.Headers.TryAddWithoutValidation(key, value);
-            }
-        }
-
-        // Apply backend authentication based on policy. Raw forward does not participate in the
-        // refresh-on-401 retry path, so the captured access token is used as-is.
-        var authResult = await ApplyBackendAuthAsync(
-            httpRequest, request, request.AccessToken, forceFreshCredential: false,
-            activity, stopwatch, serviceName, cancellationToken);
-        if (authResult != null)
-        {
-            return authResult.Value;
-        }
-
-        // Set body stream if present
-        if (bodyStream != null && contentType != null)
-        {
-            httpRequest.Content = new StreamContent(bodyStream);
-            // Parse (not the string ctor): inbound Content-Type routinely carries parameters
-            // (charset, multipart boundary). The MediaTypeHeaderValue(string) ctor rejects those
-            // with a FormatException; Parse accepts the full header value.
-            httpRequest.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
-
-            // Preserve inbound entity headers the request-headers collection cannot carry
-            // (Content-Encoding, Content-Disposition, Content-Language, Content-Range, ...).
-            // Content-Type is set above; framing headers (Content-Length / Transfer-Encoding)
-            // are deliberately excluded upstream and re-asserted by StreamContent itself.
-            if (request.ContentHeaders != null)
-            {
-                foreach (var (key, value) in request.ContentHeaders)
+                if (long.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var declaredLength))
                 {
-                    httpRequest.Content.Headers.TryAddWithoutValidation(key, value);
+                    content.Headers.ContentLength = declaredLength;
                 }
+                continue;
+            }
+
+            content.Headers.TryAddWithoutValidation(key, value);
+        }
+
+        return content;
+    }
+
+    /// <summary>
+    /// The <see cref="BadHttpRequestException"/> in an exception's chain, if any. HttpClient wraps
+    /// whatever the request content throws while it is copied to the connection.
+    /// </summary>
+    private static BadHttpRequestException? FindBadHttpRequest(Exception exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is BadHttpRequestException badRequest)
+            {
+                return badRequest;
             }
         }
 
-        logger.BackendCallStarting(request.Method, logUrl);
-
-        try
-        {
-            // Use ResponseHeadersRead to avoid buffering the response body
-            var response = await httpClient.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            var statusCode = (int)response.StatusCode;
-
-            logger.BackendCallCompleted(request.Method, logUrl, statusCode);
-
-            // Record telemetry
-            stopwatch.Stop();
-            activity?.SetTag(PortaActivitySource.Tags.HttpStatusCode, statusCode);
-            activity?.SetStatus(response.IsSuccessStatusCode ? ActivityStatusCode.Ok : ActivityStatusCode.Error);
-
-            _metrics?.RecordBackendRequest(serviceName, "http", statusCode);
-            _metrics?.RecordBackendCallDuration(stopwatch.Elapsed.TotalMilliseconds, serviceName, "http");
-
-            return SendResult.Ok(response);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            // Genuine caller cancellation (client disconnect or a global request timeout) is not
-            // a backend fault. Propagate it so the request actually aborts, instead of laundering
-            // it into a 500/504 SendResult that downstream aggregation reads as a degraded backend.
-            // The HttpClient.Timeout path below is a TaskCanceledException whose token is NOT this
-            // one, so genuine per-request timeouts still map to a 504.
-            throw;
-        }
-        catch (TaskCanceledException ex) when (ex.InnerException is TimeoutException)
-        {
-            logger.BackendCallFailed(request.Method, logUrl, ex);
-            RecordBackendError(activity, stopwatch, serviceName, 504, "Request timed out", ex);
-            return SendResult.Timeout("Request timed out");
-        }
-        catch (HttpRequestException ex)
-        {
-            logger.BackendCallFailed(request.Method, logUrl, ex);
-            RecordBackendError(activity, stopwatch, serviceName, 502, "Backend service unavailable", ex);
-            return SendResult.NetworkError("Backend service unavailable");
-        }
-        catch (Exception ex)
-        {
-            logger.BackendCallFailed(request.Method, logUrl, ex);
-            RecordBackendError(activity, stopwatch, serviceName, 500, "An unexpected error occurred", ex);
-            return SendResult.UnknownError("An unexpected error occurred");
-        }
+        return null;
     }
 
     private async Task<SendResult?> ApplyBackendAuthAsync(
@@ -589,6 +595,27 @@ internal sealed class BackendCaller(
         var policyExplicit = !string.IsNullOrEmpty(request.BackendAuthPolicy);
         var policy = ResolveEffectivePolicy(request);
 
+        var handler = authHandlerRegistry.GetHandler(policy);
+
+        if (handler == null)
+        {
+            // An explicit policy that doesn't resolve is a configuration error.
+            // Fail closed rather than silently forwarding the user's bearer token to
+            // a backend the developer never authorized.
+            if (policyExplicit)
+            {
+                logger.BackendAuthError(
+                    request.Method,
+                    SanitizeUrl(request.Url),
+                    $"Unknown backend auth policy '{policy}'. Registered policies: [{string.Join(", ", authHandlerRegistry.GetRegisteredPolicies())}]");
+                RecordBackendError(activity, stopwatch, serviceName, 500, "Unknown backend auth policy");
+                return SendResult.ConfigurationError("Backend authentication is misconfigured");
+            }
+
+            logger.LogWarning("No auth handler found for policy '{Policy}', using None", policy);
+            handler = authHandlerRegistry.GetHandler(BackendAuthPolicies.None);
+        }
+
         // Defense-in-depth trusted-host gate. The endpoint builders validate the destination against
         // PortaCore:TrustedHosts at startup, but a transformer that hand-builds a BackendRequest can
         // reach here with a user-identity policy (BearerToken/TokenExchange) pointed at any host. Before
@@ -604,27 +631,6 @@ internal sealed class BackendCaller(
                 $"Refusing to forward user token for policy '{policy}': destination host is not in PortaCore:TrustedHosts.");
             RecordBackendError(activity, stopwatch, serviceName, 502, "Untrusted backend host");
             return SendResult.NetworkError("Backend host is not trusted for user-token forwarding");
-        }
-
-        var handler = authHandlerRegistry.GetHandler(policy);
-
-        if (handler == null)
-        {
-            // An explicit policy that doesn't resolve is a configuration error.
-            // Fail closed rather than silently forwarding the user's bearer token to
-            // a backend the developer never authorized.
-            if (policyExplicit)
-            {
-                logger.BackendAuthError(
-                    request.Method,
-                    SanitizeUrl(request.Url),
-                    $"Unknown backend auth policy '{policy}'. Registered policies: [{string.Join(", ", authHandlerRegistry.GetRegisteredPolicies())}]");
-                RecordBackendError(activity, stopwatch, serviceName, 500, "Unknown backend auth policy");
-                return SendResult.ConfigurationError($"Unknown backend auth policy '{policy}'");
-            }
-
-            logger.LogWarning("No auth handler found for policy '{Policy}', using None", policy);
-            handler = authHandlerRegistry.GetHandler(BackendAuthPolicies.None);
         }
 
         if (handler != null)
@@ -653,7 +659,7 @@ internal sealed class BackendCaller(
                 // credential rejection. Mapping it to 401 would send on-call chasing the user.
                 logger.BackendAuthError(request.Method, SanitizeUrl(request.Url), ex.Message);
                 RecordBackendError(activity, stopwatch, serviceName, 500, "Backend auth misconfigured", ex);
-                return SendResult.ConfigurationError($"Backend auth misconfigured: {ex.Message}");
+                return SendResult.ConfigurationError("Backend authentication is misconfigured");
             }
             catch (Exception ex)
             {
@@ -832,7 +838,18 @@ internal sealed class BackendCaller(
             return result;
         }
 
-        var refreshed = await RefreshUserTokenAsync(httpContext, staleToken, cancellationToken);
+        string? refreshed;
+        try
+        {
+            refreshed = await RefreshUserTokenAsync(httpContext, staleToken, cancellationToken);
+        }
+        catch
+        {
+            // Nobody will read the 401 response any more.
+            result.Response?.Dispose();
+            throw;
+        }
+
         if (refreshed is null || string.Equals(refreshed, staleToken, StringComparison.Ordinal))
         {
             // No rotation -> retrying with the same token would just 401 again.
@@ -865,7 +882,11 @@ internal sealed class BackendCaller(
                 return _rotatedToken;
             }
 
-            var refreshed = await accessTokenRefresh!.ForceRefreshAsync(httpContext, staleToken);
+            // A fallback is the token off the request's cached ticket, not a rotation: it can be
+            // older than staleToken (rotated earlier in this request) and so differ from it.
+            // Retrying with it would resend an older token than the one that just got the 401.
+            var result = await accessTokenRefresh!.ForceRefreshTokensAsync(httpContext, staleToken);
+            var refreshed = result.IsFallback ? null : result.AccessToken;
             _consumedStaleToken = staleToken;
             _rotatedToken = refreshed;
             _refreshAttempted = true;
@@ -879,6 +900,11 @@ internal sealed class BackendCaller(
 
     private static bool IsRawUnauthorized(SendResult result)
         => result.IsSuccess && result.Response is { StatusCode: HttpStatusCode.Unauthorized };
+
+    // A 2xx whose body is oversized, empty or unparseable is a backend fault. Reporting it under
+    // the backend's own status would hand the client "200" with an error body, so every such
+    // failure carries 502. Parser detail stays in the log; it can name internal types.
+    private const int InvalidResponseStatus = StatusCodes.Status502BadGateway;
 
     // The effective backend-auth policy: an explicit policy string wins, otherwise UseTokenExchange
     // selects TokenExchange and the fall-through is None. Shared by the auth-application and the
@@ -898,22 +924,70 @@ internal sealed class BackendCaller(
     /// retry re-serializes the body and re-applies auth with a rotated token. Each attempt owns its
     /// own child span and stopwatch so the retry's timing/status never overwrites the first attempt's.
     /// </summary>
-    private async Task<SendResult> AttemptSendAsync<TRequest>(
+    private Task<SendResult> AttemptSendAsync<TRequest>(
         BackendRequest request,
         TRequest? body,
         string? accessToken,
         CancellationToken cancellationToken,
         bool isRefreshRetry = false)
     {
+        // A refresh retry also flags ForceFreshCredential so self-caching handlers
+        // (ClientCredentials) re-mint.
+        return SendCoreAsync(
+            request,
+            accessToken,
+            forceFreshCredential: isRefreshRetry,
+            useRetries: request.EnableRetries,
+            attemptTag: new("porta.backend.refresh_retry", isRefreshRetry),
+            createContent: () =>
+            {
+                if (body is null)
+                {
+                    return null;
+                }
+
+                // GraphQL is always JSON, regardless of RequestContentType; everything else uses
+                // the content type configured for the request.
+                return body is GraphQLRequest
+                    ? new StringContent(JsonSerializer.Serialize(body, JsonOptions), Encoding.UTF8, ContentTypes.Json)
+                    : new StringContent(
+                        contentSerializer.Serialize(body, body.GetType(), request.RequestContentType),
+                        Encoding.UTF8,
+                        request.RequestContentType.ToMediaType());
+            },
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// One send to the backend, shared by the typed and the raw path: client selection, timeout
+    /// and retry options, headers, backend auth, the send itself, and the mapping of its failures
+    /// to a <see cref="SendResult"/>. Each call owns its own span and stopwatch, so a refresh
+    /// retry's timing and status never overwrite the first attempt's.
+    /// </summary>
+    /// <param name="request">The backend request.</param>
+    /// <param name="accessToken">The user token handed to the backend-auth handler.</param>
+    /// <param name="forceFreshCredential">Makes self-caching auth handlers mint a new credential.</param>
+    /// <param name="useRetries">Whether the call goes through the client with the retry pipeline.</param>
+    /// <param name="attemptTag">A span tag that tells the kinds of send apart.</param>
+    /// <param name="createContent">Builds the request body; called after backend auth succeeded.</param>
+    /// <param name="cancellationToken">The caller's cancellation token.</param>
+    private async Task<SendResult> SendCoreAsync(
+        BackendRequest request,
+        string? accessToken,
+        bool forceFreshCredential,
+        bool useRetries,
+        KeyValuePair<string, object?> attemptTag,
+        Func<HttpContent?> createContent,
+        CancellationToken cancellationToken)
+    {
         var serviceName = ExtractServiceName(request.Url);
         // Logs get the same query-stripped URL as spans - query strings can carry tokens/API keys.
         var logUrl = SanitizeUrl(request.Url);
 
-        // Per-attempt span + stopwatch. Sharing one of each across the refresh-on-401 retry froze
-        // the stopwatch at the first attempt's duration and let the retry's 200 overwrite the first
-        // attempt's 401 on a single span, erasing the refresh from the trace.
-        // Fixed category activity name; the specific backend is carried on the
-        // bff.backend.service tag (set below) so span cardinality stays bounded.
+        // Suppressed when telemetry is opted out; the ambient reverse-proxy/host trace context
+        // still flows to the backend (see _enableTelemetry). Fixed category activity name; the
+        // specific backend is carried on the porta.backend.service tag so span cardinality stays
+        // bounded.
         using var activity = _enableTelemetry
             ? PortaActivitySource.Source.StartActivity(
                 PortaActivitySource.Activities.BackendCall,
@@ -927,13 +1001,16 @@ internal sealed class BackendCaller(
         activity?.SetTag(PortaActivitySource.Tags.HttpMethod, request.Method);
         activity?.SetTag(PortaActivitySource.Tags.HttpUrl, logUrl);
         activity?.SetTag(PortaActivitySource.Tags.BackendProtocol, "http");
-        activity?.SetTag("bff.backend.refresh_retry", isRefreshRetry);
+        activity?.SetTag(attemptTag.Key, attemptTag.Value);
 
-        // Select the appropriate HttpClient based on retry settings
-        var clientName = request.EnableRetries ? PortaHttpClients.BackendWithRetries : PortaHttpClients.Backend;
-        var httpClient = httpClientFactory.CreateClient(clientName);
+        var httpClient = httpClientFactory.CreateClient(
+            useRetries ? PortaHttpClients.BackendWithRetries : PortaHttpClients.Backend);
 
-        if (request.Timeout.HasValue)
+        // Only on the client without the retry pipeline. HttpClient.Timeout spans the whole send,
+        // retries and back-off included; on the retry client it would expire together with the
+        // first attempt's timeout and no timed-out attempt would ever be retried. There the
+        // pipeline owns the timeouts (AttemptTimeoutOption below).
+        if (request.Timeout.HasValue && !useRetries)
         {
             httpClient.Timeout = request.Timeout.Value;
         }
@@ -942,16 +1019,26 @@ internal sealed class BackendCaller(
 
         // Thread the per-endpoint retry budget onto the request so the retry pipeline's ShouldHandle
         // gate spends exactly WithRetries(n) attempts (clamped to the app-wide ceiling) instead of
-        // the global count. No-op on the non-retry client, which ignores the option.
-        if (request.EnableRetries)
+        // the global count.
+        if (useRetries)
         {
             httpRequest.Options.Set(RetryBudgetOption, request.MaxRetryAttempts);
+            if (request.RetryNonIdempotent)
+            {
+                httpRequest.Options.Set(RetryNonIdempotentOption, true);
+            }
+
+            // The resilience pipeline owns the timeouts on this client; without this the attempt
+            // timeout stays at DefaultTimeout and a longer WithTimeout(...) is cut short.
+            if (request.Timeout.HasValue)
+            {
+                httpRequest.Options.Set(AttemptTimeoutOption, request.Timeout.Value);
+            }
         }
 
         // Note: W3C Trace Context headers (traceparent/tracestate) are automatically propagated
         // by AddHttpClientInstrumentation() configured in ServiceDefaults. No manual injection needed.
 
-        // Add custom headers
         if (request.Headers != null)
         {
             foreach (var (key, value) in request.Headers)
@@ -960,52 +1047,29 @@ internal sealed class BackendCaller(
             }
         }
 
-        // Apply backend authentication using the auth handler registry. A refresh retry also
-        // flags ForceFreshCredential so self-caching handlers (ClientCredentials) re-mint.
         var authResult = await ApplyBackendAuthAsync(
-            httpRequest, request, accessToken, forceFreshCredential: isRefreshRetry,
+            httpRequest, request, accessToken, forceFreshCredential,
             activity, stopwatch, serviceName, cancellationToken);
         if (authResult != null)
         {
             return authResult.Value;
         }
 
-        // Serialize body if present, using the configured request content type.
-        // GraphQL paths force-serialize as JSON via the GraphQLRequest envelope and rely on JSON below;
-        // CallGraphQLAsync sets up its own request shape, so the RequestContentType from the public API
-        // applies to the standard CallAsync flows where the field is meaningful.
-        if (body != null)
-        {
-            string serialized;
-            string mediaType;
-            if (body is GraphQLRequest)
-            {
-                // GraphQL is always JSON, regardless of RequestContentType
-                serialized = JsonSerializer.Serialize(body, JsonOptions);
-                mediaType = ContentTypes.Json;
-            }
-            else
-            {
-                serialized = contentSerializer.Serialize(body, body.GetType(), request.RequestContentType);
-                mediaType = request.RequestContentType.ToMediaType();
-            }
-            httpRequest.Content = new StringContent(serialized, Encoding.UTF8, mediaType);
-        }
+        httpRequest.Content = createContent();
 
         logger.BackendCallStarting(request.Method, logUrl);
 
         try
         {
-            // ResponseHeadersRead so the bounded reader (ReadBoundedResponseStringAsync) can enforce
-            // the size cap BEFORE the whole body is buffered - matching the raw path. The body stream
-            // and its connection stay open until the response is disposed, which the public Call*
-            // methods now guarantee via `using`.
+            // ResponseHeadersRead: the raw path streams the body through, and the typed path's
+            // bounded reader (ReadBoundedResponseStringAsync) enforces the size cap before the
+            // whole body is buffered. The body stream and its connection stay open until the
+            // response is disposed.
             var response = await httpClient.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             var statusCode = (int)response.StatusCode;
 
             logger.BackendCallCompleted(request.Method, logUrl, statusCode);
 
-            // Record telemetry
             stopwatch.Stop();
             activity?.SetTag(PortaActivitySource.Tags.HttpStatusCode, statusCode);
             activity?.SetStatus(response.IsSuccessStatusCode ? ActivityStatusCode.Ok : ActivityStatusCode.Error);
@@ -1014,6 +1078,26 @@ internal sealed class BackendCaller(
             _metrics?.RecordBackendCallDuration(stopwatch.Elapsed.TotalMilliseconds, serviceName, "http");
 
             return SendResult.Ok(response);
+        }
+        catch (Exception ex) when (FindBadHttpRequest(ex) is { } badRequest)
+        {
+            // Only a raw call streams the client's own request body to the backend, and the
+            // server refused it while it was read: over the size limit (413), below the minimum
+            // data rate (408), malformed framing (400). The read happens inside SendAsync, so
+            // the refusal arrives wrapped in an HttpRequestException - but the client is at
+            // fault, not the backend. Surface it unwrapped with its own status and keep it out
+            // of the backend error log and failure metrics, where it would look like an outage
+            // an uploader could trigger at will.
+            stopwatch.Stop();
+            logger.BackendCallAbandonedOnRejectedRequestBody(request.Method, logUrl, badRequest.StatusCode);
+            activity?.SetStatus(ActivityStatusCode.Error, "Client request body rejected");
+            activity?.SetTag(PortaActivitySource.Tags.ErrorType, nameof(BadHttpRequestException));
+
+            if (!ReferenceEquals(ex, badRequest))
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(badRequest);
+            }
+            throw;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1024,13 +1108,20 @@ internal sealed class BackendCaller(
             // one, so genuine per-request timeouts still map to a 504.
             throw;
         }
-        catch (TaskCanceledException ex) when (ex.InnerException is TimeoutException)
+        // HttpClient.Timeout on the plain client; an attempt or total timeout of the resilience
+        // pipeline on the retry client.
+        catch (Exception ex) when (ex is Polly.Timeout.TimeoutRejectedException
+            || ex is TaskCanceledException { InnerException: TimeoutException })
         {
             logger.BackendCallFailed(request.Method, logUrl, ex);
             RecordBackendError(activity, stopwatch, serviceName, 504, "Request timed out", ex);
             return SendResult.Timeout("Request timed out");
         }
-        catch (HttpRequestException ex)
+        // A network failure, an open circuit, or the pipeline's concurrency limiter turning the
+        // call away: the backend cannot take the request right now.
+        catch (Exception ex) when (ex is HttpRequestException
+            or Polly.CircuitBreaker.BrokenCircuitException
+            or Polly.RateLimiting.RateLimiterRejectedException)
         {
             logger.BackendCallFailed(request.Method, logUrl, ex);
             RecordBackendError(activity, stopwatch, serviceName, 502, "Backend service unavailable", ex);
@@ -1053,9 +1144,12 @@ internal sealed class BackendCaller(
         if (ex != null)
         {
             activity?.SetTag(PortaActivitySource.Tags.ErrorType, ex.GetType().Name);
-            // Stack trace is recorded as an event attribute (OTel semantic conventions),
-            // not as a span tag - avoids high cardinality and potential PII in tags.
-            activity?.AddException(ex);
+            // The exception event carries the message and stack trace (event-scoped per OTel
+            // semantic conventions); it is opt-in like every other exception message in a span.
+            if (_includeExceptionMessagesInTraces)
+            {
+                activity?.AddException(ex);
+            }
         }
 
         _metrics?.RecordBackendRequest(serviceName, "http", statusCode);
@@ -1139,7 +1233,7 @@ internal sealed class BackendCaller(
             var error = response.ReasonPhrase ?? "Request failed";
             // Error-path body is best-effort: capped to avoid the same OOM, but on overflow we
             // just log without the body rather than rewriting the upstream error to "too large".
-            var responseBody = await ReadBoundedResponseStringAsync(response, cancellationToken) ?? string.Empty;
+            var responseBody = (await ReadBoundedResponseStringAsync(response, request.Timeout, cancellationToken)).Content ?? string.Empty;
             logger.BackendErrorResponseMeta(url, statusCode, error, responseBody.Length, response.Content.Headers.ContentType?.ToString());
             var loggedErrorBody = PrepareBodyForLog(responseBody);
             if (loggedErrorBody != null)
@@ -1154,11 +1248,16 @@ internal sealed class BackendCaller(
             return BackendResult<TResponse>.Failure(mappedStatus, mappedMessage, ClassifyBackendStatus(statusCode));
         }
 
-        var content = await ReadBoundedResponseStringAsync(response, cancellationToken);
+        var (content, readTimedOut) = await ReadBoundedResponseStringAsync(response, request.Timeout, cancellationToken);
+        if (readTimedOut)
+        {
+            return BackendResult<TResponse>.Failure(504, "Request timed out", BackendErrorType.Timeout);
+        }
+
         if (content == null)
         {
-            logger.BackendResponseTooLarge(url, statusCode, _maxBackendResponseBytes);
-            return BackendResult<TResponse>.Failure(statusCode, "Backend response exceeds maximum allowed size", BackendErrorType.InvalidResponse);
+            logger.BackendResponseTooLarge(url, statusCode, _responseReadLimit);
+            return BackendResult<TResponse>.Failure(InvalidResponseStatus, "Backend response exceeds maximum allowed size", BackendErrorType.InvalidResponse);
         }
 
         logger.BackendResponseMeta(url, statusCode, content.Length, response.Content.Headers.ContentType?.ToString());
@@ -1180,10 +1279,21 @@ internal sealed class BackendCaller(
         // below was never exercised by the test suite - the one place it most needed to be.)
         try
         {
-            var result = (TResponse)contentSerializer.Deserialize(content, typeof(TResponse), responseContentType)!;
+            var deserialized = contentSerializer.Deserialize(content, typeof(TResponse), responseContentType);
+            if (deserialized is null && default(TResponse) is not null)
+            {
+                // The built-in serializer throws for a null body and a value type (JsonException,
+                // or InvalidOperationException for an XML nil root), but a custom
+                // IContentSerializer may answer null; the cast below would then throw a
+                // NullReferenceException past the filter.
+                throw new InvalidOperationException(
+                    $"The response body deserialized to null, which '{typeof(TResponse)}' cannot hold.");
+            }
+
+            var result = (TResponse)deserialized!;
             return BackendResult<TResponse>.Success(result, statusCode);
         }
-        catch (Exception ex) when (ex is JsonException or System.Xml.XmlException or InvalidOperationException)
+        catch (Exception ex) when (ex is JsonException or System.Xml.XmlException or InvalidOperationException or NotSupportedException)
         {
             logger.BackendDeserializationFailed(url, statusCode, content.Length, ex);
             var loggedFailedBody = PrepareBodyForLog(content);
@@ -1191,7 +1301,7 @@ internal sealed class BackendCaller(
             {
                 logger.BackendDeserializationFailedBody(url, statusCode, loggedFailedBody);
             }
-            return BackendResult<TResponse>.Failure(statusCode, $"Invalid response format: {ex.Message}", BackendErrorType.InvalidResponse);
+            return BackendResult<TResponse>.Failure(InvalidResponseStatus, "Backend returned a response that could not be read", BackendErrorType.InvalidResponse);
         }
     }
 
@@ -1207,7 +1317,7 @@ internal sealed class BackendCaller(
         if (!response.IsSuccessStatusCode)
         {
             var error = response.ReasonPhrase ?? "Request failed";
-            var responseBody = await ReadBoundedResponseStringAsync(response, cancellationToken) ?? string.Empty;
+            var responseBody = (await ReadBoundedResponseStringAsync(response, request.Timeout, cancellationToken)).Content ?? string.Empty;
             logger.BackendErrorResponseMeta(url, statusCode, error, responseBody.Length, response.Content.Headers.ContentType?.ToString());
             var loggedErrorBody = PrepareBodyForLog(responseBody);
             if (loggedErrorBody != null)
@@ -1219,11 +1329,16 @@ internal sealed class BackendCaller(
             return BackendObjectResult.Failure(mappedStatus, mappedMessage, ClassifyBackendStatus(statusCode));
         }
 
-        var content = await ReadBoundedResponseStringAsync(response, cancellationToken);
+        var (content, readTimedOut) = await ReadBoundedResponseStringAsync(response, request.Timeout, cancellationToken);
+        if (readTimedOut)
+        {
+            return BackendObjectResult.Failure(504, "Request timed out", BackendErrorType.Timeout);
+        }
+
         if (content == null)
         {
-            logger.BackendResponseTooLarge(url, statusCode, _maxBackendResponseBytes);
-            return BackendObjectResult.Failure(statusCode, "Backend response exceeds maximum allowed size", BackendErrorType.InvalidResponse);
+            logger.BackendResponseTooLarge(url, statusCode, _responseReadLimit);
+            return BackendObjectResult.Failure(InvalidResponseStatus, "Backend response exceeds maximum allowed size", BackendErrorType.InvalidResponse);
         }
 
         logger.BackendResponseMeta(url, statusCode, content.Length, response.Content.Headers.ContentType?.ToString());
@@ -1246,7 +1361,7 @@ internal sealed class BackendCaller(
             var result = contentSerializer.Deserialize(content, responseType, responseContentType);
             return BackendObjectResult.Success(result, statusCode);
         }
-        catch (Exception ex) when (ex is JsonException or System.Xml.XmlException or InvalidOperationException)
+        catch (Exception ex) when (ex is JsonException or System.Xml.XmlException or InvalidOperationException or NotSupportedException)
         {
             logger.BackendDeserializationFailed(url, statusCode, content.Length, ex);
             var loggedFailedBody = PrepareBodyForLog(content);
@@ -1254,7 +1369,7 @@ internal sealed class BackendCaller(
             {
                 logger.BackendDeserializationFailedBody(url, statusCode, loggedFailedBody);
             }
-            return BackendObjectResult.Failure(statusCode, $"Invalid response format: {ex.Message}", BackendErrorType.InvalidResponse);
+            return BackendObjectResult.Failure(InvalidResponseStatus, "Backend returned a response that could not be read", BackendErrorType.InvalidResponse);
         }
     }
 }
@@ -1327,4 +1442,8 @@ internal static partial class BackendCallerLogging
     [LoggerMessage(EventId = 14012, Level = LogLevel.Debug,
         Message = "Backend returned 401; minting fresh client-credentials token and retrying once: {Method} {Url}")]
     public static partial void BackendMintingFreshClientCredentialsOn401(this ILogger logger, string method, string url);
+
+    [LoggerMessage(EventId = 14014, Level = LogLevel.Debug,
+        Message = "Backend call abandoned: the server rejected the client's request body with {StatusCode}: {Method} {Url}")]
+    public static partial void BackendCallAbandonedOnRejectedRequestBody(this ILogger logger, string method, string url, int statusCode);
 }

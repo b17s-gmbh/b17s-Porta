@@ -117,7 +117,7 @@ app.MapRawForward()
 
 A transformer is where you reshape the backend response. Inherit a base class (here
 `PassThroughTransformer<T>`, overriding `TransformResponse` to strip an internal field), register it
-with `AddTransformer<T>()`, then map it with `MapTransformer<,>()`. See
+with `AddPortaTransformer<T>()`, then map it with `MapTransformer<,>()`. See
 [Transformers](docs/transformers.md) for the full hierarchy.
 
 ```csharp
@@ -130,7 +130,7 @@ public class ProductsTransformer : PassThroughTransformer<ProductsResponse>
 ```
 
 ```csharp
-builder.Services.AddTransformer<ProductsTransformer>();
+builder.Services.AddPortaTransformer<ProductsTransformer>();
 
 app.MapTransformer<ProductsTransformer, ProductsResponse>()
     .FromGet("/api/products")
@@ -156,6 +156,7 @@ app.MapTransformer<ProductsTransformer, ProductsResponse>()
 | [HA Deployment](docs/ha-deployment.md) | Running multiple replicas behind a load balancer without sticky sessions |
 | [API Gateway Use](docs/api-gateway.md) | When to use this library as a gateway, and when to pick something else |
 | [Advanced](docs/advanced.md) | API versioning, MapGroup, OpenAPI metadata, and composing framework features |
+| [Migration Guide 0.6 → 0.7](docs/migration-0.7.md) | Upgrading from 0.6: breaking changes and changed behavior |
 
 ## Try it (runnable demo)
 
@@ -193,9 +194,11 @@ Built-in policies:
 |--------|-------------|---------------|
 | `None` | No authentication | No |
 | `BasicAuth` | HTTP Basic auth from config | No |
+| `ApiKey` | Fixed API key from config, as `Authorization` or a custom header | No |
+| `ClientCredentials` | Token of the BFF itself (OAuth client-credentials grant) | No |
 | `BearerToken` | Forward user's token | Yes |
 | `TokenExchange` | Exchange for backend token (needs an audience - see [Authentication](docs/authentication.md#backend-authentication)) | Yes |
-| *Custom* | Anything else (HMAC, API keys, client credentials) — implement `IBackendAuthHandler` | Depends |
+| *Custom* | Anything else (HMAC, mTLS, …) — implement `IBackendAuthHandler` | Depends |
 
 Per-backend configuration:
 

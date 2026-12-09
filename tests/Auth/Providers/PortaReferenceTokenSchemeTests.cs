@@ -97,7 +97,7 @@ public sealed class PortaReferenceTokenSchemeTests
                     services.AddDistributedMemoryCache();
 
                     // Stub introspection so the test needs no real IdP. Registered before the scheme
-                    // so AddReferenceTokenService's TryAdd keeps our fake.
+                    // so AddPortaReferenceTokenService's TryAdd keeps our fake.
                     services.AddSingleton<IReferenceTokenService>(new FakeIntrospector());
 
                     // The headline: one registration line turns opaque tokens into a real scheme.

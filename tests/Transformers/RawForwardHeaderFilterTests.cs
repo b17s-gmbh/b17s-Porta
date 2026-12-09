@@ -185,6 +185,14 @@ public class RawForwardHeaderFilterTests
         Assert.True(RawForwardHeaderFilter.IsForwardingHeader("forwarded"));
         Assert.True(RawForwardHeaderFilter.IsForwardingHeader("X-Forwarded-For"));
         Assert.True(RawForwardHeaderFilter.IsForwardingHeader("x-forwarded-proto"));
+
+        // The same claims under vendor names: a client must not be able to assert its own IP,
+        // host or URL to the backend through them either.
+        foreach (var header in new[] { "X-Real-IP", "x-client-ip", "True-Client-IP", "X-Cluster-Client-IP", "X-Original-URL", "X-Rewrite-URL", "X-Original-Host" })
+        {
+            Assert.True(RawForwardHeaderFilter.IsForwardingHeader(header), header);
+            Assert.True(RawForwardHeaderFilter.IsSensitiveClientHeader(header), header);
+        }
         Assert.False(RawForwardHeaderFilter.IsForwardingHeader("Cookie"));
         Assert.False(RawForwardHeaderFilter.IsForwardingHeader("Authorization"));
     }
@@ -271,6 +279,13 @@ public class RawForwardHeaderFilterTests
         Assert.True(RawForwardHeaderFilter.IsSensitiveBackendResponseHeader("Content-Security-Policy-Report-Only"));
         Assert.True(RawForwardHeaderFilter.IsSensitiveBackendResponseHeader("Server"));
         Assert.True(RawForwardHeaderFilter.IsSensitiveBackendResponseHeader("X-Powered-By"));
+
+        // Applied by the browser to the BFF origin: clearing its cookies, opening its
+        // cookie-authenticated responses to other sites, re-routing its later requests.
+        foreach (var header in new[] { "Clear-Site-Data", "Alt-Svc", "Access-Control-Allow-Origin", "access-control-allow-credentials", "Access-Control-Expose-Headers" })
+        {
+            Assert.True(RawForwardHeaderFilter.IsSensitiveBackendResponseHeader(header), header);
+        }
         Assert.False(RawForwardHeaderFilter.IsSensitiveBackendResponseHeader("Content-Type"));
         Assert.False(RawForwardHeaderFilter.IsSensitiveBackendResponseHeader("Cache-Control"));
     }

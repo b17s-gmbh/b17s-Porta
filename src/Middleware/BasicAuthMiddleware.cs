@@ -122,13 +122,17 @@ internal sealed class BasicAuthMiddleware(RequestDelegate next, ILogger<BasicAut
 
             // Authentication successful - store username in context
             context.Items["BasicAuthUsername"] = username;
-            await next(context);
         }
         catch (Exception ex)
         {
             logger.BasicAuthenticationError(ex);
             await ChallengeAsync(context);
+            return;
         }
+
+        // Outside the try: a failure in the endpoint is not an authentication failure and must
+        // reach the exception handler as itself, not be answered with a credential prompt.
+        await next(context);
     }
 
     private static Task ChallengeAsync(HttpContext context)
@@ -197,5 +201,15 @@ public static class BasicAuthMiddlewareExtensions
     /// <param name="app">The application builder.</param>
     /// <returns>The same <see cref="IApplicationBuilder"/> instance, for chaining.</returns>
     public static IApplicationBuilder UseBasicAuth(this IApplicationBuilder app)
-        => app.UseMiddleware<BasicAuthMiddleware>();
+    {
+        // Lets the startup check tell "middleware missing" from "middleware present". Only
+        // registered with AddPortaCore; the middleware itself works without it.
+        if (app.ApplicationServices.GetService(typeof(Extensions.BasicAuthPipelineMarker))
+            is Extensions.BasicAuthPipelineMarker marker)
+        {
+            marker.MiddlewareRegistered = true;
+        }
+
+        return app.UseMiddleware<BasicAuthMiddleware>();
+    }
 }

@@ -48,31 +48,31 @@ public static class PortaActivitySource
     public static class Activities
     {
         /// <summary>Span covering the handling of an inbound BFF request end-to-end.</summary>
-        public const string PortaRequest = "bff.request";
+        public const string PortaRequest = "porta.request";
 
         /// <summary>Span covering execution of a transformer (request/response transformation).</summary>
-        public const string Transformation = "bff.transformation";
+        public const string Transformation = "porta.transformation";
 
         /// <summary>Span covering a raw forward of a request to a backend without transformation.</summary>
-        public const string RawForward = "bff.raw_forward";
+        public const string RawForward = "porta.raw_forward";
 
         /// <summary>Span covering an outbound call to a backend service.</summary>
-        public const string BackendCall = "bff.backend";
+        public const string BackendCall = "porta.backend";
 
         /// <summary>Span covering authentication of an inbound request.</summary>
-        public const string Authentication = "bff.authentication";
+        public const string Authentication = "porta.authentication";
 
         /// <summary>Span covering an OAuth/OIDC token exchange.</summary>
-        public const string TokenExchange = "bff.token_exchange";
+        public const string TokenExchange = "porta.token_exchange";
 
         /// <summary>Span covering a token refresh operation.</summary>
-        public const string TokenRefresh = "bff.token_refresh";
+        public const string TokenRefresh = "porta.token_refresh";
 
         /// <summary>Span covering a backend health check.</summary>
-        public const string HealthCheck = "bff.health_check";
+        public const string HealthCheck = "porta.health_check";
 
         /// <summary>Span covering a session management operation (create, invalidate, etc.).</summary>
-        public const string SessionManagement = "bff.session";
+        public const string SessionManagement = "porta.session";
     }
 
     /// <summary>
@@ -83,10 +83,10 @@ public static class PortaActivitySource
         // General
 
         /// <summary>Tag for the name of the BFF service.</summary>
-        public const string ServiceName = "bff.service.name";
+        public const string ServiceName = "porta.service.name";
 
         /// <summary>Tag for the BFF component that produced the span (e.g. transformer, middleware).</summary>
-        public const string Component = "bff.component";
+        public const string Component = "porta.component";
 
         // HTTP
 
@@ -105,51 +105,51 @@ public static class PortaActivitySource
         // Backend
 
         /// <summary>Tag for the name of the backend service being called.</summary>
-        public const string BackendService = "bff.backend.service";
+        public const string BackendService = "porta.backend.service";
 
         /// <summary>Tag for the protocol used to reach the backend (e.g. http, grpc).</summary>
-        public const string BackendProtocol = "bff.backend.protocol";
+        public const string BackendProtocol = "porta.backend.protocol";
 
         /// <summary>Tag for the backend endpoint (URL or address) being called.</summary>
-        public const string BackendEndpoint = "bff.backend.endpoint";
+        public const string BackendEndpoint = "porta.backend.endpoint";
 
         /// <summary>Tag for the logical backend operation being invoked.</summary>
-        public const string BackendOperation = "bff.backend.operation";
+        public const string BackendOperation = "porta.backend.operation";
 
         // Transformation
 
         /// <summary>Tag for the transformation strategy applied.</summary>
-        public const string TransformationStrategy = "bff.transformation.strategy";
+        public const string TransformationStrategy = "porta.transformation.strategy";
 
         /// <summary>Tag for the specific transformation rule applied.</summary>
-        public const string TransformationRule = "bff.transformation.rule";
+        public const string TransformationRule = "porta.transformation.rule";
 
         // Authentication
 
         /// <summary>Tag for the authentication provider that handled the request.</summary>
-        public const string AuthProvider = "bff.auth.provider";
+        public const string AuthProvider = "porta.auth.provider";
 
         /// <summary>Tag for the authenticated user's identifier.</summary>
-        public const string AuthUserId = "bff.auth.user_id";
+        public const string AuthUserId = "porta.auth.user_id";
 
         /// <summary>Tag for the type of token used for authentication (e.g. bearer, reference).</summary>
-        public const string AuthTokenType = "bff.auth.token_type";
+        public const string AuthTokenType = "porta.auth.token_type";
 
         // Health Check
 
         /// <summary>Tag for the resulting health status of a health check.</summary>
-        public const string HealthStatus = "bff.health.status";
+        public const string HealthStatus = "porta.health.status";
 
         /// <summary>Tag for the number of backends evaluated during a health check.</summary>
-        public const string HealthBackendCount = "bff.health.backend_count";
+        public const string HealthBackendCount = "porta.health.backend_count";
 
         // Session
 
         /// <summary>Tag for the session identifier.</summary>
-        public const string SessionId = "bff.session.id";
+        public const string SessionId = "porta.session.id";
 
         /// <summary>Tag for the user identifier associated with a session.</summary>
-        public const string SessionUserId = "bff.session.user_id";
+        public const string SessionUserId = "porta.session.user_id";
 
         // Error
         // Note: stack traces are intentionally NOT exposed as a tag - they are high-cardinality
@@ -169,33 +169,33 @@ public static class PortaActivitySource
     public static class Events
     {
         /// <summary>Event marking that an inbound request was received.</summary>
-        public const string RequestReceived = "bff.request.received";
+        public const string RequestReceived = "porta.request.received";
 
         /// <summary>Event marking that request processing completed.</summary>
-        public const string RequestCompleted = "bff.request.completed";
+        public const string RequestCompleted = "porta.request.completed";
 
         /// <summary>Event marking that an outbound backend call started.</summary>
-        public const string BackendCallStarted = "bff.backend.call_started";
+        public const string BackendCallStarted = "porta.backend.call_started";
 
         /// <summary>Event marking that an outbound backend call completed.</summary>
-        public const string BackendCallCompleted = "bff.backend.call_completed";
+        public const string BackendCallCompleted = "porta.backend.call_completed";
 
         /// <summary>Event marking that a transformation started.</summary>
-        public const string TransformationStarted = "bff.transformation.started";
+        public const string TransformationStarted = "porta.transformation.started";
 
         /// <summary>Event marking that a transformation completed.</summary>
-        public const string TransformationCompleted = "bff.transformation.completed";
+        public const string TransformationCompleted = "porta.transformation.completed";
 
         /// <summary>Event marking that authentication started.</summary>
-        public const string AuthenticationStarted = "bff.authentication.started";
+        public const string AuthenticationStarted = "porta.authentication.started";
 
         /// <summary>Event marking that authentication completed.</summary>
-        public const string AuthenticationCompleted = "bff.authentication.completed";
+        public const string AuthenticationCompleted = "porta.authentication.completed";
 
         /// <summary>Event marking that a health check was performed.</summary>
-        public const string HealthCheckPerformed = "bff.health_check.performed";
+        public const string HealthCheckPerformed = "porta.health_check.performed";
 
         /// <summary>Event marking that an error occurred during processing.</summary>
-        public const string ErrorOccurred = "bff.error.occurred";
+        public const string ErrorOccurred = "porta.error.occurred";
     }
 }

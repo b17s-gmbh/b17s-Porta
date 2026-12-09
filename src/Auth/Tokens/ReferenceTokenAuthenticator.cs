@@ -86,7 +86,7 @@ internal sealed class ReferenceTokenAuthenticator(
     {
         if (TryExtractToken(context.Request, out var token))
         {
-            await cache.RemoveAsync(BuildIntrospectionCacheKey(token), cancellationToken);
+            await cache.RemoveAsync(BuildIntrospectionCacheKey(token, Options.Authority), cancellationToken);
         }
     }
 
@@ -101,9 +101,20 @@ internal sealed class ReferenceTokenAuthenticator(
         // ValidAudiences/ValidClientIds/ValidIssuers or the validation flags takes effect immediately
         // rather than waiting for the entry to expire. Negative entries short-circuit to prevent
         // unbounded introspection traffic for revoked / unknown tokens.
-        var cacheKey = BuildIntrospectionCacheKey(token);
-        var cachedData = await cache.GetStringAsync(cacheKey, cancellationToken);
-        if (!string.IsNullOrEmpty(cachedData))
+        var cacheKey = BuildIntrospectionCacheKey(token, options.Authority);
+        // The cache is an optimisation. If it is unavailable the token is still introspected, so
+        // a cache outage costs latency instead of failing every reference-token request.
+        byte[]? cachedData = null;
+        try
+        {
+            cachedData = await cache.GetAsync(cacheKey, cancellationToken);
+        }
+        catch (Exception ex) when (!ex.IsCanceledBy(cancellationToken))
+        {
+            logger.IntrospectionCacheUnavailable(ex);
+        }
+
+        if (cachedData is { Length: > 0 })
         {
             ReferenceTokenIntrospectionResult? cachedResult;
             try
@@ -116,12 +127,26 @@ internal sealed class ReferenceTokenAuthenticator(
                 // cache miss - without this catch, every request for the same token rethrows
                 // JsonException and breaks all logins until the entry expires.
                 logger.CorruptIntrospectionCacheEntry(ex);
-                await cache.RemoveAsync(cacheKey, cancellationToken);
                 cachedResult = null;
+                try
+                {
+                    await cache.RemoveAsync(cacheKey, cancellationToken);
+                }
+                catch (Exception removeEx) when (!removeEx.IsCanceledBy(cancellationToken))
+                {
+                    logger.IntrospectionCacheUnavailable(removeEx);
+                }
             }
 
             if (cachedResult?.IsActive == true)
             {
+                // The entry can outlive the token it describes (minimum cache duration, clock
+                // differences between replicas), so the verdict is only as good as its expiry.
+                if (cachedResult.ExpiresAt is { } expiresAt && expiresAt <= _timeProvider.GetUtcNow())
+                {
+                    return null;
+                }
+
                 // A cached active verdict does not grant a free pass past audience/issuer/client_id
                 // checks that may have been tightened since the entry was written.
                 return ValidateBinding(cachedResult, options) ? cachedResult : null;
@@ -160,12 +185,23 @@ internal sealed class ReferenceTokenAuthenticator(
                 return null;
             }
 
+            // A failed write must not turn a verdict the IdP just confirmed into a rejection.
             var cacheDuration = CalculateCacheDuration(introspectionResult, options);
-            await cache.SetStringAsync(cacheKey, JsonSerializer.Serialize(introspectionResult),
-                new DistributedCacheEntryOptions
+            if (cacheDuration > TimeSpan.Zero)
+            {
+                try
                 {
-                    AbsoluteExpirationRelativeToNow = cacheDuration
-                }, cancellationToken);
+                    await cache.SetAsync(cacheKey, JsonSerializer.SerializeToUtf8Bytes(introspectionResult),
+                        new DistributedCacheEntryOptions
+                        {
+                            AbsoluteExpirationRelativeToNow = cacheDuration
+                        }, cancellationToken);
+                }
+                catch (Exception ex) when (!ex.IsCanceledBy(cancellationToken))
+                {
+                    logger.IntrospectionCacheUnavailable(ex);
+                }
+            }
 
             return introspectionResult;
         }
@@ -288,11 +324,13 @@ internal sealed class ReferenceTokenAuthenticator(
     /// Builds the introspection cache key as <c>introspection_{SHA256(token)}</c>. The raw bearer
     /// token is never used verbatim as a key, so anyone with cache read access (co-tenants, operators
     /// running KEYS/SCAN/MONITOR, backups, replicas) cannot enumerate or replay live tokens from the
-    /// keyspace.
+    /// keyspace. The authority is part of the digest, so applications that share a cache but
+    /// trust different IdPs never read each other's verdicts.
     /// </summary>
-    internal static string BuildIntrospectionCacheKey(string token)
+    internal static string BuildIntrospectionCacheKey(string token, string? authority)
     {
-        var digest = SHA256.HashData(Encoding.UTF8.GetBytes(token));
+        var digest = SHA256.HashData(Encoding.UTF8.GetBytes(
+            string.IsNullOrEmpty(authority) ? token : authority + '\n' + token));
         return $"introspection_{Convert.ToHexString(digest)}";
     }
 
@@ -301,12 +339,22 @@ internal sealed class ReferenceTokenAuthenticator(
         if (options.NegativeCacheDuration <= TimeSpan.Zero)
             return;
 
-        var payload = JsonSerializer.Serialize(new ReferenceTokenIntrospectionResult { IsActive = false });
-        await cache.SetStringAsync(cacheKey, payload,
-            new DistributedCacheEntryOptions
-            {
-                AbsoluteExpirationRelativeToNow = options.NegativeCacheDuration
-            }, cancellationToken);
+        var payload = JsonSerializer.SerializeToUtf8Bytes(new ReferenceTokenIntrospectionResult { IsActive = false });
+
+        // A failed write costs only the next request another introspection; the token is
+        // rejected either way.
+        try
+        {
+            await cache.SetAsync(cacheKey, payload,
+                new DistributedCacheEntryOptions
+                {
+                    AbsoluteExpirationRelativeToNow = options.NegativeCacheDuration
+                }, cancellationToken);
+        }
+        catch (Exception ex) when (!ex.IsCanceledBy(cancellationToken))
+        {
+            logger.IntrospectionCacheUnavailable(ex);
+        }
     }
 
     private TimeSpan CalculateCacheDuration(ReferenceTokenIntrospectionResult result, ReferenceTokenAuthOptions options)
@@ -314,10 +362,13 @@ internal sealed class ReferenceTokenAuthenticator(
         if (!result.ExpiresAt.HasValue)
             return options.DefaultCacheDuration;
 
-        var duration = result.ExpiresAt.Value - _timeProvider.GetUtcNow() - TimeSpan.FromSeconds(30); // 30s buffer
+        // Never cache past the token's own expiry: a token with two seconds left is cached for
+        // two seconds (zero or less means "do not cache"), not for the ten-second floor.
+        var remaining = result.ExpiresAt.Value - _timeProvider.GetUtcNow();
+        var duration = remaining - TimeSpan.FromSeconds(30); // 30s buffer
 
         if (duration < TimeSpan.FromSeconds(10))
-            return TimeSpan.FromSeconds(10);
+            return remaining < TimeSpan.FromSeconds(10) ? remaining : TimeSpan.FromSeconds(10);
         if (duration > options.MaxCacheDuration)
             return options.MaxCacheDuration;
 
@@ -354,6 +405,10 @@ internal static partial class ReferenceTokenAuthenticatorLogging
     [LoggerMessage(EventId = 13507, Level = LogLevel.Warning,
         Message = "Reference token rejected: iss='{Issuer}' did not match the configured authority/issuers")]
     public static partial void IssuerMismatch(this ILogger logger, string issuer);
+
+    [LoggerMessage(EventId = 13514, Level = LogLevel.Warning,
+        Message = "Introspection cache unavailable; continuing without it")]
+    public static partial void IntrospectionCacheUnavailable(this ILogger logger, Exception ex);
 
     [LoggerMessage(EventId = 13508, Level = LogLevel.Warning,
         Message = "Discarding corrupt introspection cache entry (old shape or partial write); evicting and re-introspecting")]

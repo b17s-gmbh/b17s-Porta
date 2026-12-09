@@ -47,6 +47,44 @@ public sealed class SessionAdminMiddlewareTests
         Assert.Equal(0, sessions.GetByEmailCallCount);
     }
 
+    [Theory]
+    [InlineData("GET")]
+    [InlineData("DELETE")]
+    public async Task PolicyThatDoesNotRequireAnAuthenticatedUser_StillRefusesAnAnonymousCaller(string method)
+    {
+        // A policy built from RequireAssertion alone - a network or header check - succeeds for
+        // a caller nobody authenticated. Session administration is not anonymous for that.
+        var sessions = new RecordingSessionManagement();
+        using var host = await CreateHostAsync(sessions, authenticatedAs: null, assertionOnlyPolicy: true);
+        var client = host.GetTestServer().CreateClient();
+
+        var response = await client.SendAsync(
+            new HttpRequestMessage(new HttpMethod(method), "/bff/admin/sessions?email=victim@example.com"),
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.Equal(0, sessions.GetByEmailCallCount);
+        Assert.Equal(0, sessions.TerminateByEmailCallCount);
+    }
+
+    [Fact]
+    public async Task PolicyThatDoesNotRequireAnAuthenticatedUser_AdmitsAnAuthenticatedCallerItAccepts()
+    {
+        var sessions = new RecordingSessionManagement();
+        using var host = await CreateHostAsync(
+            sessions,
+            authenticatedAs: new AuthenticatedUser("user-1", "user@example.com", IsAdmin: false),
+            assertionOnlyPolicy: true);
+        var client = host.GetTestServer().CreateClient();
+
+        var response = await client.GetAsync(
+            "/bff/admin/sessions?email=victim@example.com",
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(1, sessions.GetByEmailCallCount);
+    }
+
     [Fact]
     public async Task NonAdminUser_Returns403_EvenForOwnEmail()
     {
@@ -147,6 +185,153 @@ public sealed class SessionAdminMiddlewareTests
     }
 
     [Fact]
+    public async Task DeleteSession_TeardownFailed_Returns503_NotNotFound()
+    {
+        // The session service answers false only when the teardown failed (cache outage). "404
+        // Session not found" told the admin the session was gone while it was still alive.
+        var sessions = new RecordingSessionManagement { TerminateSucceeds = false };
+        using var host = await CreateHostAsync(
+            sessions,
+            authenticatedAs: new AuthenticatedUser("admin-1", "admin@example.com", IsAdmin: true));
+        var client = host.GetTestServer().CreateClient();
+
+        var response = await client.DeleteAsync(
+            "/bff/admin/sessions/sid-1",
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(SessionTokenRevocation.Revoked, true, "revoked")]
+    [InlineData(SessionTokenRevocation.Failed, false, "failed")]
+    [InlineData(SessionTokenRevocation.NothingToRevoke, false, "nothing_to_revoke")]
+    public async Task DeleteSession_ReportsWhatHappenedToTheTokens_NotWhatWasAskedFor(
+        SessionTokenRevocation outcome, bool expectedTokensRevoked, string expectedName)
+    {
+        // The response used to echo the revokeTokens parameter: "tokensRevoked: true" also when
+        // the IdP had refused the revocation and the refresh token was still valid.
+        var sessions = new RecordingSessionManagement { TokenRevocation = outcome };
+        using var host = await CreateHostAsync(
+            sessions,
+            authenticatedAs: new AuthenticatedUser("admin-1", "admin@example.com", IsAdmin: true));
+        var client = host.GetTestServer().CreateClient();
+
+        var response = await client.DeleteAsync(
+            "/bff/admin/sessions/sid-1?revokeTokens=true",
+            TestContext.Current.CancellationToken);
+
+        response.EnsureSuccessStatusCode();
+        using var body = System.Text.Json.JsonDocument.Parse(
+            await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(expectedTokensRevoked, body.RootElement.GetProperty("tokensRevoked").GetBoolean());
+        Assert.Equal(expectedName, body.RootElement.GetProperty("tokenRevocation").GetString());
+    }
+
+    [Fact]
+    public async Task DeleteByEmail_ReportsSessionsWhoseTokensWereNotRevoked()
+    {
+        var sessions = new RecordingSessionManagement { TerminatedByEmail = 3, TokenRevocationFailures = 1 };
+        using var host = await CreateHostAsync(
+            sessions,
+            authenticatedAs: new AuthenticatedUser("admin-1", "admin@example.com", IsAdmin: true));
+        var client = host.GetTestServer().CreateClient();
+
+        var response = await client.DeleteAsync(
+            "/bff/admin/sessions?email=user@example.com&revokeTokens=true",
+            TestContext.Current.CancellationToken);
+
+        response.EnsureSuccessStatusCode();
+        using var body = System.Text.Json.JsonDocument.Parse(
+            await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(3, body.RootElement.GetProperty("terminatedCount").GetInt32());
+        Assert.False(body.RootElement.GetProperty("tokensRevoked").GetBoolean());
+        Assert.Equal(1, body.RootElement.GetProperty("tokenRevocationFailures").GetInt32());
+    }
+
+    [Theory]
+    [InlineData(2, true)]
+    [InlineData(0, false)]
+    public async Task DeleteByEmail_TokensRevoked_OnlyWhenATokenWasRevoked(int tokensRevoked, bool expected)
+    {
+        // As for a single session: sessions that had no refresh token are "nothing to revoke",
+        // not "revoked", even though no revocation failed.
+        var sessions = new RecordingSessionManagement { TerminatedByEmail = 2, TokensRevoked = tokensRevoked };
+        using var host = await CreateHostAsync(
+            sessions,
+            authenticatedAs: new AuthenticatedUser("admin-1", "admin@example.com", IsAdmin: true));
+        var client = host.GetTestServer().CreateClient();
+
+        var response = await client.DeleteAsync(
+            "/bff/admin/sessions?email=user@example.com&revokeTokens=true",
+            TestContext.Current.CancellationToken);
+
+        response.EnsureSuccessStatusCode();
+        using var body = System.Text.Json.JsonDocument.Parse(
+            await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(expected, body.RootElement.GetProperty("tokensRevoked").GetBoolean());
+        Assert.Equal(0, body.RootElement.GetProperty("tokenRevocationFailures").GetInt32());
+    }
+
+    [Fact]
+    public async Task PolicyBoundToAnotherScheme_AdmitsACallerOfThatScheme()
+    {
+        // The policy names its own authentication scheme. Its caller is not the default scheme's
+        // user, so evaluating the requirements against HttpContext.User alone always said 401.
+        var sessions = new RecordingSessionManagement();
+        using var host = await CreateHostAsync(
+            sessions,
+            authenticatedAs: null,
+            tokenCaller: new AuthenticatedUser("ops-tool", "ops@example.com", IsAdmin: true),
+            policyOnTokenScheme: true);
+        var client = host.GetTestServer().CreateClient();
+
+        var response = await client.GetAsync(
+            "/bff/admin/sessions?email=user@example.com",
+            TestContext.Current.CancellationToken);
+
+        response.EnsureSuccessStatusCode();
+        Assert.Equal(1, sessions.GetByEmailCallCount);
+    }
+
+    [Fact]
+    public async Task PolicyBoundToAnotherScheme_IsNotSatisfiedByTheDefaultSchemesUser()
+    {
+        // A session user who happens to carry the admin claim does not satisfy a policy that
+        // admits the token scheme only.
+        var sessions = new RecordingSessionManagement();
+        using var host = await CreateHostAsync(
+            sessions,
+            authenticatedAs: new AuthenticatedUser("admin-1", "admin@example.com", IsAdmin: true),
+            tokenCaller: null,
+            policyOnTokenScheme: true);
+        var client = host.GetTestServer().CreateClient();
+
+        var response = await client.GetAsync(
+            "/bff/admin/sessions?email=user@example.com",
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.Equal(0, sessions.GetByEmailCallCount);
+    }
+
+    [Fact]
+    public async Task Responses_AreNotCacheable()
+    {
+        var sessions = new RecordingSessionManagement();
+        using var host = await CreateHostAsync(
+            sessions,
+            authenticatedAs: new AuthenticatedUser("admin-1", "admin@example.com", IsAdmin: true));
+        var client = host.GetTestServer().CreateClient();
+
+        var response = await client.GetAsync(
+            "/bff/admin/sessions?email=user@example.com",
+            TestContext.Current.CancellationToken);
+
+        Assert.True(response.Headers.CacheControl?.NoStore);
+    }
+
+    [Fact]
     public async Task DeleteSession_RevokesTokens_WhenExplicitlyRequested()
     {
         var sessions = new RecordingSessionManagement();
@@ -216,10 +401,91 @@ public sealed class SessionAdminMiddlewareTests
         response.EnsureSuccessStatusCode();
     }
 
+    [Theory]
+    // The email index itself cannot be read.
+    [InlineData("porta:email_sessions:user@example.com")]
+    // The index can, the record of a session in it cannot: the list would be incomplete.
+    [InlineData("porta:session_meta:sid-1")]
+    public async Task ListSessions_CacheFailure_Returns503_NotAnEmptyList(string unreadableKey)
+    {
+        // "sessionCount: 0" during a cache outage tells an admin that a compromised account has
+        // no sessions left to terminate.
+        var cache = new FailingReadCache(new Microsoft.Extensions.Caching.Distributed.MemoryDistributedCache(
+            Options.Create(new Microsoft.Extensions.Caching.Memory.MemoryDistributedCacheOptions())));
+        var sessions = new SessionManagementService(
+            cache,
+            Options.Create(new b17s.Porta.Configuration.SessionAuthenticationConfiguration()),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<SessionManagementService>.Instance);
+        await sessions.RegisterSessionAsync("sid-1", "sub-1", email: "user@example.com");
+        using var host = await CreateHostAsync(
+            sessions,
+            authenticatedAs: new AuthenticatedUser("admin-1", "admin@example.com", IsAdmin: true));
+        var client = host.GetTestServer().CreateClient();
+
+        var healthy = await client.GetFromJsonAsync<System.Text.Json.JsonElement>(
+            "/bff/admin/sessions?email=user@example.com", TestContext.Current.CancellationToken);
+        Assert.Equal(1, healthy.GetProperty("sessionCount").GetInt32());
+
+        cache.FailReadsOf = unreadableKey;
+        var response = await client.GetAsync(
+            "/bff/admin/sessions?email=user@example.com", TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        var body = await response.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>(TestContext.Current.CancellationToken);
+        Assert.False(body.TryGetProperty("sessionCount", out _));
+        Assert.Equal("user@example.com", body.GetProperty("email").GetString());
+        Assert.False(string.IsNullOrEmpty(body.GetProperty("error").GetString()));
+    }
+
+    [Fact]
+    public async Task ListSessions_UserWithoutSessions_StillReturns200WithZero()
+    {
+        var sessions = new SessionManagementService(
+            new Microsoft.Extensions.Caching.Distributed.MemoryDistributedCache(
+                Options.Create(new Microsoft.Extensions.Caching.Memory.MemoryDistributedCacheOptions())),
+            Options.Create(new b17s.Porta.Configuration.SessionAuthenticationConfiguration()),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<SessionManagementService>.Instance);
+        using var host = await CreateHostAsync(
+            sessions,
+            authenticatedAs: new AuthenticatedUser("admin-1", "admin@example.com", IsAdmin: true));
+        var client = host.GetTestServer().CreateClient();
+
+        var body = await client.GetFromJsonAsync<System.Text.Json.JsonElement>(
+            "/bff/admin/sessions?email=nobody@example.com", TestContext.Current.CancellationToken);
+
+        Assert.Equal(0, body.GetProperty("sessionCount").GetInt32());
+    }
+
+    private sealed class FailingReadCache(Microsoft.Extensions.Caching.Distributed.IDistributedCache inner)
+        : Microsoft.Extensions.Caching.Distributed.IDistributedCache
+    {
+        public string? FailReadsOf { get; set; }
+
+        public byte[]? Get(string key) => inner.Get(key);
+        public Task<byte[]?> GetAsync(string key, CancellationToken token = default) =>
+            key == FailReadsOf ? throw new InvalidOperationException("Simulated cache outage") : inner.GetAsync(key, token);
+        public void Refresh(string key) => inner.Refresh(key);
+        public Task RefreshAsync(string key, CancellationToken token = default) => inner.RefreshAsync(key, token);
+        public void Remove(string key) => inner.Remove(key);
+        public Task RemoveAsync(string key, CancellationToken token = default) => inner.RemoveAsync(key, token);
+        public void Set(string key, byte[] value, Microsoft.Extensions.Caching.Distributed.DistributedCacheEntryOptions options) => inner.Set(key, value, options);
+        public Task SetAsync(string key, byte[] value, Microsoft.Extensions.Caching.Distributed.DistributedCacheEntryOptions options, CancellationToken token = default) =>
+            inner.SetAsync(key, value, options, token);
+    }
+
+    private const string TokenScheme = "Token";
+
+    /// <param name="tokenCaller">
+    /// When set, a second scheme ("Token") authenticates this user and the admin policy is bound
+    /// to that scheme - admin tooling that sends a token instead of the session cookie.
+    /// </param>
     private static async Task<IHost> CreateHostAsync(
         ISessionManagementService sessionManagement,
         AuthenticatedUser? authenticatedAs,
-        ILoggerProvider? loggerProvider = null)
+        ILoggerProvider? loggerProvider = null,
+        AuthenticatedUser? tokenCaller = null,
+        bool policyOnTokenScheme = false,
+        bool assertionOnlyPolicy = false)
     {
         var hostBuilder = new HostBuilder()
             .ConfigureWebHost(webHost =>
@@ -238,10 +504,26 @@ public sealed class SessionAdminMiddlewareTests
                     services.AddAuthentication(StubAuthHandler.SchemeName)
                         .AddScheme<StubAuthSchemeOptions, StubAuthHandler>(
                             StubAuthHandler.SchemeName,
-                            options => options.User = authenticatedAs);
+                            options => options.User = authenticatedAs)
+                        .AddScheme<StubAuthSchemeOptions, StubAuthHandler>(
+                            TokenScheme,
+                            options => options.User = tokenCaller);
                     services.AddAuthorization(options =>
                     {
-                        options.AddPolicy(AdminPolicy, p => p.RequireClaim(ClaimTypes.Role, "Admin"));
+                        options.AddPolicy(AdminPolicy, p =>
+                        {
+                            if (assertionOnlyPolicy)
+                            {
+                                p.RequireAssertion(_ => true);
+                                return;
+                            }
+
+                            if (policyOnTokenScheme)
+                            {
+                                p.AddAuthenticationSchemes(TokenScheme);
+                            }
+                            p.RequireClaim(ClaimTypes.Role, "Admin");
+                        });
                     });
                 });
                 webHost.Configure(app =>
@@ -339,26 +621,32 @@ public sealed class SessionAdminMiddlewareTests
             return Task.FromResult<IReadOnlyList<SessionInfo>>([]);
         }
 
-        public Task<int> TerminateSessionsByEmailAsync(string email, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
+        public Task<SessionsTerminationResult> TerminateSessionsByEmailAsync(string email, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
         {
             TerminateByEmailCallCount++;
             LastRevokeTokens = revokeTokens;
             LastReason = reason;
-            return Task.FromResult(0);
+            return Task.FromResult(new SessionsTerminationResult(TerminatedByEmail, TokenRevocationFailures, TokensRevoked));
         }
 
-        public Task<bool> TerminateSessionAsync(string sessionId, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
+        public bool TerminateSucceeds { get; set; } = true;
+        public SessionTokenRevocation TokenRevocation { get; set; } = SessionTokenRevocation.NotRequested;
+        public int TokenRevocationFailures { get; set; }
+        public int TokensRevoked { get; set; }
+        public int TerminatedByEmail { get; set; }
+
+        public Task<SessionTerminationResult> TerminateSessionAsync(string sessionId, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
         {
             TerminateBySessionIdCallCount++;
             LastRevokeTokens = revokeTokens;
             LastReason = reason;
-            return Task.FromResult(true);
+            return Task.FromResult(new SessionTerminationResult(TerminateSucceeds, TokenRevocation));
         }
 
         public Task RegisterSessionAsync(string sessionId, string userId, string? email = null, string? ipAddress = null, string? userAgent = null, string? encryptedRefreshToken = null) => Task.CompletedTask;
         public Task UpdateRefreshTokenAsync(string sessionId, string? encryptedRefreshToken) => Task.CompletedTask;
         public string? ProtectRefreshToken(string? refreshToken) => refreshToken;
-        public Task<int> TerminateSessionsBySubjectAsync(string subject, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified") => Task.FromResult(0);
+        public Task<SessionsTerminationResult> TerminateSessionsBySubjectAsync(string subject, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified") => Task.FromResult(new SessionsTerminationResult(0, TokenRevocationFailures, TokensRevoked));
         public Task TouchSessionAsync(string sessionId) => Task.CompletedTask;
     }
 }

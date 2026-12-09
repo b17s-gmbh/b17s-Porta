@@ -47,10 +47,9 @@ public static class AuthenticationServiceExtensions
     /// <c>services.AddStackExchangeRedisCache()</c>. For development falls back to an
     /// in-memory cache via <c>AddDistributedMemoryCache()</c>.
     /// <para/>
-    /// This method is idempotent: calling it more than once (in either overload, or
-    /// implicitly via <c>AddPortaOidcAuth</c>) applies the additional options binding
-    /// through the options pipeline but registers the authentication schemes and
-    /// services only once.
+    /// This method is idempotent: calling it more than once (in either overload) applies
+    /// the additional options binding through the options pipeline but registers the
+    /// authentication schemes and services only once.
     /// </summary>
     /// <param name="services">The service collection</param>
     /// <param name="configuration">The configuration root to bind <see cref="SessionAuthenticationConfiguration"/> from</param>
@@ -114,10 +113,8 @@ public static class AuthenticationServiceExtensions
         // "Scheme already exists: Cookies" at the first authentication resolve - and
         // would stack a second resilience handler on the named token HttpClient plus
         // duplicate every plain AddScoped descriptor (running SessionAuthProvider twice
-        // per request through the composite). This also makes AddPortaOidcAuth (which
-        // delegates here) safely combinable with a direct AddPortaAuthentication call.
-        // The Configure calls in the public overloads run before this guard so repeated
-        // calls still compose through the options pipeline.
+        // per request through the composite). The Configure calls in the public overloads
+        // run before this guard so repeated calls still compose through the options pipeline.
         if (services.Any(d => d.ServiceType == typeof(PortaAuthenticationMarker)))
         {
             return services;
@@ -129,9 +126,7 @@ public static class AuthenticationServiceExtensions
         // on the first OIDC redirect. ValidateOnStart promotes validation from
         // "on first resolve" to "on host start" so the failure surfaces as a
         // startup error instead of a 500 on the first request that touches the
-        // options. The OidcAuthOptions subclass has its own validator registered
-        // by AddPortaOidcAuth so we don't fire validation against an unconfigured
-        // OidcAuthOptions when only AddPortaAuthentication is used.
+        // options.
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<
                 IValidateOptions<SessionAuthenticationConfiguration>,
@@ -143,7 +138,7 @@ public static class AuthenticationServiceExtensions
         services.AddAuthenticationCore();
         services.AddTokenServices();
         services.AddSessionManagement();
-        services.AddOidcEndpoints();
+        services.AddPortaOidcEndpoints();
 
         return services;
     }
@@ -172,31 +167,54 @@ public static class AuthenticationServiceExtensions
                 var config = cfg.Value;
                 options.Cookie.Name = config.CookieName + ".session";
                 options.Cookie.HttpOnly = config.Cookie.HttpOnly;
-                options.Cookie.SecurePolicy = ParseSecurePolicy(config.Cookie.SecurePolicy);
-                options.Cookie.SameSite = ParseSameSite(config.Cookie.SameSite);
+                options.Cookie.SecurePolicy = config.Cookie.SecurePolicy;
+                options.Cookie.SameSite = config.Cookie.SameSite;
                 options.IdleTimeout = TimeSpan.FromMinutes(config.SessionTimeoutInMin);
                 options.Cookie.IsEssential = true;
             });
 
         // Data Protection is required by DistributedCacheTicketStore + revocation, so
         // register unconditionally. Persistence backends (Redis) should be layered on
-        // top via Aspire or the consuming app. SetApplicationName/SetDefaultKeyLifetime
-        // are the eager-snapshot equivalents of configuring ApplicationDiscriminator /
-        // KeyManagementOptions.NewKeyLifetime; we configure those from IOptions instead.
+        // top via Aspire or the consuming app.
+        //
+        // Application name and key lifetime belong to the app's Data Protection setup, which
+        // other parts of the app share. Porta therefore only fills in what nobody decided:
+        // an explicit SessionAuthentication:DataProtection value is applied, everything else
+        // leaves a SetApplicationName(...) / SetDefaultKeyLifetime(...) of the app in place -
+        // whether it was called before or after AddPortaAuthentication.
         services.AddDataProtection();
         services.AddOptions<DataProtectionOptions>()
-            .Configure<IOptions<SessionAuthenticationConfiguration>>((options, cfg) =>
-                options.ApplicationDiscriminator =
-                    ResolveDataProtectionApplicationName(cfg.Value.DataProtection.ApplicationName));
+            .Configure<IOptions<SessionAuthenticationConfiguration>, IServiceProvider>((options, cfg, sp) =>
+                options.ApplicationDiscriminator = ResolveApplicationDiscriminator(
+                    cfg.Value.DataProtection.ApplicationName,
+                    options.ApplicationDiscriminator,
+                    sp.GetApplicationUniqueIdentifier()));
         services.AddOptions<KeyManagementOptions>()
             .Configure<IOptions<SessionAuthenticationConfiguration>>((options, cfg) =>
-                options.NewKeyLifetime = TimeSpan.FromDays(cfg.Value.DataProtection.KeyLifetimeDays));
+            {
+                if (cfg.Value.DataProtection.KeyLifetimeDays is { } days)
+                {
+                    options.NewKeyLifetime = TimeSpan.FromDays(days);
+                }
+            });
 
         // Always register the ticket store + its options. Cookies carry only an
         // opaque id; tokens live server-side.
         services.AddOptions<TicketStoreOptions>()
             .Configure<IOptions<SessionAuthenticationConfiguration>>((opts, cfg) =>
-                opts.DefaultSlidingExpiration = TimeSpan.FromMinutes(cfg.Value.SessionTimeoutInMin));
+            {
+                opts.DefaultSlidingExpiration = TimeSpan.FromMinutes(cfg.Value.SessionTimeoutInMin);
+
+                // One namespace for every session entry in the cache (ticket, session record,
+                // indexes), taken from SessionKeys.Prefix. A ticket prefix the consumer set
+                // explicitly is left alone.
+                var keyNamespace = SessionCacheKeys.Namespace(cfg.Value);
+                opts.KeyNamespace = keyNamespace;
+                if (opts.CacheKeyPrefix == TicketStoreOptions.DefaultCacheKeyPrefix)
+                {
+                    opts.CacheKeyPrefix = SessionCacheKeys.TicketPrefix(keyNamespace);
+                }
+            });
         services.AddSingleton<ITicketStore, DistributedCacheTicketStore>();
 
         // Refresh-lock auto-pick, deferred to first resolve so it observes the
@@ -238,6 +256,14 @@ public static class AuthenticationServiceExtensions
     /// </summary>
     private static void AddCookieAndOidcAuthentication(IServiceCollection services)
     {
+        // Registered before AddOpenIdConnect so that it runs before the handler's own
+        // post-configuration, which would otherwise have created the backchannel already. This
+        // is the client that redeems the authorization code - client secret and code verifier in
+        // the form - and calls UserInfo.
+        services.AddOptions<OpenIdConnectOptions>(OpenIdConnectDefaults.AuthenticationScheme)
+            .PostConfigure(options => options.Backchannel ??= CreateIdpBackchannel(
+                options.BackchannelHttpHandler, options.BackchannelTimeout));
+
         services.AddAuthentication(options =>
         {
             options.DefaultScheme = CookieAuthenticationDefaults.AuthenticationScheme;
@@ -260,8 +286,8 @@ public static class AuthenticationServiceExtensions
                 var config = cfg.Value;
                 opts.Cookie.Name = config.CookieName;
                 opts.Cookie.HttpOnly = config.Cookie.HttpOnly;
-                opts.Cookie.SecurePolicy = ParseSecurePolicy(config.Cookie.SecurePolicy);
-                opts.Cookie.SameSite = ParseSameSite(config.Cookie.SameSite);
+                opts.Cookie.SecurePolicy = config.Cookie.SecurePolicy;
+                opts.Cookie.SameSite = config.Cookie.SameSite;
                 opts.Cookie.IsEssential = true;
                 opts.ExpireTimeSpan = TimeSpan.FromMinutes(config.Cookie.ExpireTimeSpanMinutes);
                 opts.SlidingExpiration = config.Cookie.SlidingExpiration;
@@ -287,6 +313,16 @@ public static class AuthenticationServiceExtensions
                 options.SaveTokens = true;
                 options.GetClaimsFromUserInfoEndpoint = config.QueryUserInfoEndpoint;
 
+                // The handler copies only a fixed set of UserInfo fields onto the principal, and
+                // email_verified is not among them. Without it an address that only UserInfo
+                // vouches for never counts as verified (see RegisterSessionAsync below).
+                options.ClaimActions.MapUniqueJsonKey("email_verified", "email_verified");
+
+                // The handler drops `iss` from the principal by default. It is what tells two
+                // users with the same `sub` apart when the authority issues tokens for more
+                // than one issuer (multi-tenant, federated) - per-user cache keys include it.
+                options.ClaimActions.Remove("iss");
+
                 options.Scope.Clear();
                 foreach (var s in (config.Scope ?? "openid profile email").Split(' ', StringSplitOptions.RemoveEmptyEntries))
                 {
@@ -296,39 +332,242 @@ public static class AuthenticationServiceExtensions
                 // The signing scheme is the cookie scheme - this is what triggers
                 // ITicketStore on successful sign-in.
                 options.SignInScheme = CookieAuthenticationDefaults.AuthenticationScheme;
+            })
+            // Porta's event handlers are attached in PostConfigure and chain after whatever is
+            // registered by then, so a consumer handler set through Configure - before or after
+            // AddPortaAuthentication - is neither overwritten nor able to displace Porta's. A
+            // consumer handler that answers the event (sets a result) keeps precedence.
+            .PostConfigure(options =>
+            {
+                // A Configure that cleared it leaves the handler to create its own events object,
+                // which would carry none of Porta's handlers.
+                options.Events ??= new OpenIdConnectEvents();
 
-                options.Events.OnTokenValidated = OnTokenValidatedAsync;
+                var tokenValidated = options.Events.OnTokenValidated;
+                options.Events.OnTokenValidated = async context =>
+                {
+                    await tokenValidated(context);
+                    if (context.Result is null)
+                    {
+                        await OnTokenValidatedAsync(context);
+                    }
+                };
+
+                var ticketReceived = options.Events.OnTicketReceived;
+                options.Events.OnTicketReceived = async context =>
+                {
+                    await ticketReceived(context);
+                    if (context.Result is null)
+                    {
+                        await OnTicketReceivedAsync(context);
+                    }
+                };
+
+                var redirectToIdentityProvider = options.Events.OnRedirectToIdentityProvider;
+                options.Events.OnRedirectToIdentityProvider = async context =>
+                {
+                    await redirectToIdentityProvider(context);
+
+                    // The scope actually requested - after any change a consumer handler made to
+                    // the message - so the session's refresh grants ask for exactly what was
+                    // granted. The properties are protected into the state after this event.
+                    if (!string.IsNullOrEmpty(context.ProtocolMessage.Scope))
+                    {
+                        context.Properties.Items[AccessTokenRefreshService.SignInScopePropertyKey] = context.ProtocolMessage.Scope;
+                    }
+                };
+
+                var remoteFailure = options.Events.OnRemoteFailure;
+                options.Events.OnRemoteFailure = async context =>
+                {
+                    await remoteFailure(context);
+                    if (context.Result is null)
+                    {
+                        await SignInFailureHandler.HandleAsync(context);
+                    }
+                };
             });
+
     }
 
     /// <summary>
-    /// Called by the OIDC handler after id_token validation. We pull the refresh
-    /// token off the token-endpoint response, encrypt it, and register the session
-    /// with <see cref="ISessionManagementService"/> so that admin force-logout and
-    /// back-channel logout flows can reach this session and revoke its tokens at
-    /// the IdP.
+    /// Called by the OIDC handler after id_token validation. Assigns the session id (and a
+    /// per-login id) to the authentication properties, so the ticket store can point from it to
+    /// the ticket and later handlers can read it. The session itself is registered in
+    /// <see cref="OnTicketReceivedAsync"/>, once the principal is complete.
     /// </summary>
-    private static async Task OnTokenValidatedAsync(
+    private static Task OnTokenValidatedAsync(
         Microsoft.AspNetCore.Authentication.OpenIdConnect.TokenValidatedContext context)
     {
+        // One value per sign-in, on every ticket - also where no session id is assigned below.
+        // The ticket store tells a sign-in from an earlier one by it: a removed ticket is not
+        // written back, and a renewal does not overwrite tokens refreshed in the meantime.
+        context.Properties?.Items[DistributedCacheTicketStore.LoginIdPropertyKey] = Guid.NewGuid().ToString("N");
+
         var sp = context.HttpContext.RequestServices;
-        var sessionManagement = sp.GetService<ISessionManagementService>();
-        if (sessionManagement is null)
+        if (sp.GetService<ISessionManagementService>() is null)
         {
-            return;
+            return Task.CompletedTask;
         }
 
         var principal = context.Principal;
-        if (principal is null)
+        if (principal is null || string.IsNullOrEmpty(ResolveSubject(principal)))
+        {
+            return Task.CompletedTask;
+        }
+
+        // The cookie ticket id won't exist until SignInAsync runs (after this event).
+        // Prefer the IdP-issued `sid` (per-login, addressable by back-channel logout),
+        // otherwise mint a fresh per-login id. We deliberately do NOT fall back to
+        // `sub`: it's stable across logins, so reusing it would collapse multiple
+        // concurrent logins for one user onto a single metadata record.
+        var sessionId = principal.FindFirst("sid")?.Value ?? Guid.NewGuid().ToString("N");
+
+        // Stash the sessionId on the auth properties so that:
+        //  1) DistributedCacheTicketStore can point from it to the ticket (the ticket itself
+        //     is stored under a key of its own; see the remarks on that class), keeping
+        //     metadata and ticket addressable by the same id, and
+        //  2) AccessTokenRefreshService can sync rotated refresh tokens onto the
+        //     same session metadata record.
+        if (context.Properties is not null)
+        {
+            context.Properties.Items[DistributedCacheTicketStore.SessionIdPropertyKey] = sessionId;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Called by the OIDC handler once the principal is complete, right before it signs the user
+    /// in. Ends the session of the auth cookie the request arrived with, and registers the new
+    /// session with <see cref="ISessionManagementService"/> so that admin force-logout and
+    /// back-channel logout can reach it and revoke its tokens at the IdP.
+    /// </summary>
+    /// <remarks>
+    /// This is the first point at which the principal is complete: the UserInfo endpoint is
+    /// queried after <c>OnTokenValidated</c>, so an IdP that sends <c>email</c> /
+    /// <c>email_verified</c> only from UserInfo would otherwise never get an email index entry.
+    /// <para>
+    /// Unlike the earlier events, an exception thrown here is not turned into a remote failure
+    /// by the handler, so that is done explicitly.
+    /// </para>
+    /// </remarks>
+    private static async Task OnTicketReceivedAsync(TicketReceivedContext context)
+    {
+        var httpContext = context.HttpContext;
+        var sessionManagement = httpContext.RequestServices.GetService<ISessionManagementService>();
+        var sessionId = DistributedCacheTicketStore.GetSessionId(context.Properties);
+
+        try
+        {
+            await EndSessionOfRequestCookieAsync(context, sessionManagement, sessionId);
+
+            if (sessionManagement is not null
+                && context.Principal is not null
+                && context.Properties is not null
+                && sessionId is not null)
+            {
+                await RegisterSessionAsync(httpContext, sessionManagement, context.Principal, context.Properties, sessionId);
+            }
+        }
+        catch (Exception ex) when (!ex.IsCanceledBy(httpContext.RequestAborted))
+        {
+            var failure = new RemoteFailureContext(context.HttpContext, context.Scheme, context.Options, ex)
+            {
+                Properties = context.Properties,
+            };
+            await context.Options.Events.RemoteFailure(failure);
+
+            if (failure.Result is { Handled: true })
+            {
+                context.HandleResponse();
+                return;
+            }
+
+            if (failure.Result is { Skipped: true })
+            {
+                context.SkipHandler();
+                return;
+            }
+
+            throw new AuthenticationFailureException("An error was encountered while handling the remote login.", ex);
+        }
+    }
+
+    // The claim under which the cookie handler keeps the ticket key in the cookie
+    // (CookieAuthenticationHandler.SessionIdClaim, which is private).
+    private const string CookieTicketKeyClaim = "Microsoft.AspNetCore.Authentication.Cookies-SessionId";
+
+    /// <summary>
+    /// Ends the session the request's auth cookie belongs to, before the new sign-in is stored.
+    /// </summary>
+    /// <remarks>
+    /// The cookie handler signs in under the ticket key of the cookie the request arrived with,
+    /// as long as that ticket still resolves - it only asks the store for a new key otherwise.
+    /// The cookie on a sign-in callback is not necessarily the user's own: someone who signed in
+    /// themselves, planted their cookie in another browser and sent that browser through the
+    /// login would afterwards hold a cookie naming the other user's ticket. With the old ticket
+    /// removed, the handler stores the new sign-in under a fresh key.
+    /// </remarks>
+    private static async Task EndSessionOfRequestCookieAsync(
+        TicketReceivedContext context,
+        ISessionManagementService? sessionManagement,
+        string? newSessionId)
+    {
+        var httpContext = context.HttpContext;
+        var cookieOptions = httpContext.RequestServices
+            .GetRequiredService<IOptionsMonitor<CookieAuthenticationOptions>>()
+            .Get(context.Options.SignInScheme ?? CookieAuthenticationDefaults.AuthenticationScheme);
+
+        if (cookieOptions.SessionStore is not { } store
+            || string.IsNullOrEmpty(cookieOptions.Cookie.Name)
+            || cookieOptions.CookieManager.GetRequestCookie(httpContext, cookieOptions.Cookie.Name) is not { Length: > 0 } cookie)
         {
             return;
         }
 
+        var cookieTicket = cookieOptions.TicketDataFormat.Unprotect(cookie);
+        if (cookieTicket?.Principal.FindFirst(CookieTicketKeyClaim)?.Value is not { Length: > 0 } ticketKey)
+        {
+            return;
+        }
+
+        var previous = await store.RetrieveAsync(ticketKey, httpContext, CancellationToken.None);
+        if (previous is null)
+        {
+            return;
+        }
+
+        await store.RemoveAsync(ticketKey, httpContext, CancellationToken.None);
+
+        // The session that ticket belonged to is over - no browser holds a cookie for it any
+        // more - unless this sign-in continues it (same session id). Its record and index
+        // entries go with it; its tokens are not revoked here, to keep an IdP round trip out of
+        // the sign-in.
+        if (sessionManagement is not null
+            && DistributedCacheTicketStore.GetSessionId(previous.Properties) is { } previousSessionId
+            && !string.Equals(previousSessionId, newSessionId, StringComparison.Ordinal))
+        {
+            await sessionManagement.TerminateSessionAsync(
+                previousSessionId, revokeTokens: false, CancellationToken.None, reason: "superseded");
+        }
+    }
+
+    private static string? ResolveSubject(ClaimsPrincipal principal) =>
+        principal.FindFirst(ClaimTypes.NameIdentifier)?.Value
+        ?? principal.FindFirst("sub")?.Value;
+
+    private static async Task RegisterSessionAsync(
+        HttpContext httpContext,
+        ISessionManagementService sessionManagement,
+        ClaimsPrincipal principal,
+        AuthenticationProperties properties,
+        string sessionId)
+    {
         // `sub` is the primary identity key. It's the only OIDC claim guaranteed to be a
         // unique, stable, IdP-scoped identifier for the end user (OIDC Core §2). Without
         // it we have nothing safe to index sessions by - bail.
-        var userId = principal.FindFirst(ClaimTypes.NameIdentifier)?.Value
-            ?? principal.FindFirst("sub")?.Value;
+        var userId = ResolveSubject(principal);
         if (string.IsNullOrEmpty(userId))
         {
             return;
@@ -348,29 +587,12 @@ public static class AuthenticationServiceExtensions
             email = null;
         }
 
-        var refreshToken = context.TokenEndpointResponse?.RefreshToken;
+        // SaveTokens put the token-endpoint response on the properties.
+        var refreshToken = properties.GetTokenValue("refresh_token");
         var encryptedRefreshToken = sessionManagement.ProtectRefreshToken(refreshToken);
 
-        var ip = context.HttpContext.Connection.RemoteIpAddress?.ToString();
-        var userAgent = context.HttpContext.Request.Headers.UserAgent.ToString();
-
-        // The cookie ticket id won't exist until SignInAsync runs (after this event).
-        // Prefer the IdP-issued `sid` (per-login, addressable by back-channel logout),
-        // otherwise mint a fresh per-login id. We deliberately do NOT fall back to
-        // `sub`: it's stable across logins, so reusing it would collapse multiple
-        // concurrent logins for one user onto a single metadata record.
-        var sessionId = principal.FindFirst("sid")?.Value
-            ?? Guid.NewGuid().ToString("N");
-
-        // Stash the sessionId on the auth properties so that:
-        //  1) DistributedCacheTicketStore.StoreAsync can use it as the ticket key
-        //     (keeping metadata and ticket addressable by the same id), and
-        //  2) AccessTokenRefreshService can sync rotated refresh tokens onto the
-        //     same session metadata record.
-        if (context.Properties is not null)
-        {
-            context.Properties.Items[SessionIdPropertyKey] = sessionId;
-        }
+        var ip = httpContext.Connection.RemoteIpAddress?.ToString();
+        var userAgent = httpContext.Request.Headers.UserAgent.ToString();
 
         await sessionManagement.RegisterSessionAsync(
             sessionId,
@@ -382,16 +604,22 @@ public static class AuthenticationServiceExtensions
     }
 
     /// <summary>
-    /// AuthenticationProperties.Items key under which the BFF-assigned sessionId is
-    /// stored. Shared by the ticket store and the refresh path so all three
-    /// (metadata, ticket, rotated tokens) stay addressable by the same id.
+    /// Decides the Data Protection application discriminator at the point Porta's configuration
+    /// runs. An explicit Porta setting wins. Without one, a value the app set itself is kept;
+    /// Porta's derived default only replaces the framework's host default
+    /// (<paramref name="hostDefault"/>, the content-root path) or an unset value.
     /// </summary>
-    internal const string SessionIdPropertyKey = ".bff.session_id";
+    internal static string ResolveApplicationDiscriminator(string configured, string? current, string? hostDefault)
+    {
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            return configured;
+        }
 
-    // Fail-fast parsers: a typo in appsettings (e.g. "Allways") used to silently
-    // downgrade the cookie's secure policy or pin SameSite back to a default,
-    // masking the misconfiguration. Throwing at startup forces the operator to
-    // fix the value instead of shipping with weaker cookie security than intended.
+        var setByApp = !string.IsNullOrEmpty(current) && !string.Equals(current, hostDefault, StringComparison.Ordinal);
+        return setByApp ? current! : ResolveDataProtectionApplicationName(configured);
+    }
+
     /// <summary>
     /// Resolves the Data Protection application name. An explicit non-empty
     /// config value wins; otherwise we derive a stable per-host name from the
@@ -410,26 +638,6 @@ public static class AuthenticationServiceExtensions
         return string.IsNullOrWhiteSpace(entry) ? "Porta" : $"{entry}/Porta";
     }
 
-    private static CookieSecurePolicy ParseSecurePolicy(string value) => value switch
-    {
-        "Always" => CookieSecurePolicy.Always,
-        "SameAsRequest" => CookieSecurePolicy.SameAsRequest,
-        "None" => CookieSecurePolicy.None,
-        _ => throw new InvalidOperationException(
-            $"Invalid Cookie.SecurePolicy value '{value}'. Expected one of: " +
-            "Always, SameAsRequest, None."),
-    };
-
-    private static SameSiteMode ParseSameSite(string value) => value switch
-    {
-        "Strict" => SameSiteMode.Strict,
-        "Lax" => SameSiteMode.Lax,
-        "None" => SameSiteMode.None,
-        _ => throw new InvalidOperationException(
-            $"Invalid Cookie.SameSite value '{value}'. Expected one of: " +
-            "Strict, Lax, None."),
-    };
-
     /// <summary>
     /// Adds core authentication providers and context services.
     /// </summary>
@@ -440,13 +648,15 @@ public static class AuthenticationServiceExtensions
         services.AddScoped<ITokenStorage, SessionTokenStorage>();
 
         // Register IReferenceTokenService for ReferenceTokenAuthProvider.
-        // TryAdd so AddReferenceTokenAuthentication (opt-in) doesn't double-register.
+        // TryAdd so AddPortaReferenceTokenAuthentication (opt-in) doesn't double-register.
         services.TryAddSingleton<IReferenceTokenService, ReferenceTokenService>();
 
         // Authentication providers
+        // SessionAuthProvider.RefreshAsync persists rotated tokens through the current request.
+        services.AddHttpContextAccessor();
         services.AddScoped<SessionAuthProvider>();
         // ReferenceTokenAuthProvider delegates to the shared authenticator, so it must be
-        // registered alongside the provider on this path too (TryAdd: AddReferenceTokenAuthentication
+        // registered alongside the provider on this path too (TryAdd: AddPortaReferenceTokenAuthentication
         // may also register it).
         services.TryAddScoped<ReferenceTokenAuthenticator>();
         services.AddScoped<ReferenceTokenAuthProvider>();
@@ -458,7 +668,7 @@ public static class AuthenticationServiceExtensions
             new AuthenticationProviderRegistration(sp.GetRequiredService<SessionAuthProvider>()));
 
         // Discovery service for OIDC configuration. TryAdd so a multi-frontend BFF that also calls
-        // AddReferenceTokenAuthentication (which registers the same service) ends up with a single
+        // AddPortaReferenceTokenAuthentication (which registers the same service) ends up with a single
         // descriptor regardless of call order.
         services.TryAddSingleton<IDiscoveryService, DiscoveryService>();
 
@@ -466,11 +676,22 @@ public static class AuthenticationServiceExtensions
     }
 
     /// <summary>
-    /// Adds token services (refresh, exchange, revocation, introspection).
+    /// Registers the named <see cref="PortaHttpClients.Token"/> client and the startup check that
+    /// guards it. Every path that talks to an IdP uses this client - the session flows, but also
+    /// the client-credentials backend policy (AddPortaCore) and discovery for reference tokens -
+    /// so each of those registrations calls this; without it they would silently fall back to the
+    /// default HttpClient: no resilience pipeline, a 100 s timeout, redirects followed, cookies kept.
+    /// Idempotent.
     /// </summary>
-    private static IServiceCollection AddTokenServices(
-        this IServiceCollection services)
+    internal static IServiceCollection AddPortaTokenHttpClient(this IServiceCollection services)
     {
+        if (services.Any(d => d.ServiceType == typeof(PortaTokenHttpClientMarker)))
+        {
+            return services;
+        }
+
+        services.AddSingleton<PortaTokenHttpClientMarker>();
+
         // Add named HttpClient for token operations with resilience. No client.Timeout is
         // set here: AddStandardResilienceHandler resets HttpClient.Timeout to infinite and
         // owns all timeouts via AttemptTimeout/TotalRequestTimeout, which
@@ -480,9 +701,13 @@ public static class AuthenticationServiceExtensions
         // external Configure/PostConfigure of the configuration is honored.
         services.AddHttpClient(PortaHttpClients.Token, client =>
         {
+            // Token, revocation and discovery responses are a few kilobytes. The cap keeps a
+            // broken or hostile endpoint from having an arbitrarily large body buffered.
+            client.MaxResponseContentBufferSize = MaxIdpResponseBytes;
             client.DefaultRequestHeaders.Accept.Add(
                 new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
         })
+        .ConfigurePrimaryHttpMessageHandler(CreateIdpHandler)
         .AddStandardResilienceHandler()
         .Configure((options, sp) =>
         {
@@ -491,6 +716,66 @@ public static class AuthenticationServiceExtensions
             ConfigureTokenResilience(options, config.Resilience);
         });
 
+        // Guard against the named-client registration getting out of sync with the
+        // const string consumers resolve by. If the name is missing at startup,
+        // IHttpClientFactory silently returns the default unconfigured client and
+        // the standard resilience handler is bypassed for every auth call.
+        services.AddHostedService<AuthHttpClientStartupCheck>();
+
+        return services;
+    }
+
+    private sealed class PortaTokenHttpClientMarker;
+
+    // Generous for a JWKS document with many keys, the largest response these clients read.
+    internal const long MaxIdpResponseBytes = 4 * 1024 * 1024;
+
+    /// <summary>
+    /// Primary handler of the clients that talk to the IdP: token, revocation, introspection and
+    /// discovery requests.
+    /// </summary>
+    internal static System.Net.Http.SocketsHttpHandler CreateIdpHandler() => new()
+    {
+        // A 307/308 makes the client repeat the request - form body included - at the new
+        // location. That body carries the client secret, the refresh token, the client assertion
+        // or the token being introspected; only the Authorization header is dropped on the way
+        // to another origin. Endpoints come from the discovery document and are called as given.
+        AllowAutoRedirect = false,
+
+        // The handler is shared by every request; nothing an IdP sets as a cookie belongs on the
+        // next one.
+        UseCookies = false,
+    };
+
+    /// <summary>
+    /// The client the OpenIdConnect and JwtBearer handlers make their own IdP calls with. Left
+    /// alone, the handlers build one that follows redirects and keeps cookies. A handler the
+    /// application set through <c>BackchannelHttpHandler</c> is used as given; a
+    /// <c>Backchannel</c> it set is not replaced at all.
+    /// </summary>
+    internal static HttpClient CreateIdpBackchannel(HttpMessageHandler? handler, TimeSpan timeout)
+    {
+        var client = new HttpClient(handler ?? CreateIdpHandler())
+        {
+            Timeout = timeout,
+            MaxResponseContentBufferSize = MaxIdpResponseBytes,
+        };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("b17s.Porta");
+        return client;
+    }
+
+    private static void AddTokenMetadataTransportCheck(this IServiceCollection services)
+        => services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<Microsoft.Extensions.Hosting.IHostedService, TokenMetadataTransportStartupCheck>());
+
+    /// <summary>
+    /// Adds token services (refresh, exchange, revocation, introspection).
+    /// </summary>
+    private static IServiceCollection AddTokenServices(
+        this IServiceCollection services)
+    {
+        services.AddPortaTokenHttpClient();
+
         // PortaCoreOptions is also registered by AddPortaCore; ensure the options
         // pipeline is wired here so AddPortaAuthentication standalone (no AddPortaCore)
         // still resolves the IOptions<PortaCoreOptions> dependency on
@@ -498,12 +783,6 @@ public static class AuthenticationServiceExtensions
         // AddOptions<T>() is idempotent - any earlier Configure<PortaCoreOptions>(...)
         // wins.
         services.AddOptions<PortaCoreOptions>();
-
-        // Guard against the named-client registration getting out of sync with the
-        // const string consumers resolve by. If the name is missing at startup,
-        // IHttpClientFactory silently returns the default unconfigured client and
-        // the standard resilience handler is bypassed for every auth call.
-        services.AddHostedService<AuthHttpClientStartupCheck>();
 
         // Register token services
         services.AddScoped<ITokenRefreshService, TokenRefreshService>();
@@ -521,7 +800,9 @@ public static class AuthenticationServiceExtensions
             sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<PortaCoreOptions>>(),
             sessionManagement: sp.GetService<ISessionManagementService>(),
             ticketStore: sp.GetService<Microsoft.AspNetCore.Authentication.Cookies.ITicketStore>(),
-            metrics: sp.GetService<b17s.Porta.Telemetry.PortaMetrics>()));
+            metrics: sp.GetService<b17s.Porta.Telemetry.PortaMetrics>(),
+            keyNamespace: SessionCacheKeys.Namespace(
+                sp.GetService<Microsoft.Extensions.Options.IOptions<SessionAuthenticationConfiguration>>()?.Value)));
 
         return services;
     }
@@ -557,6 +838,15 @@ public static class AuthenticationServiceExtensions
             options.Retry.MaxRetryAttempts = resilience.MaxRetryAttempts;
             options.Retry.Delay = TimeSpan.FromSeconds(resilience.InitialDelaySeconds);
             options.Retry.UseJitter = resilience.UseJitter;
+
+            // Requests that must be sent exactly once (the refresh grant) opt out per request.
+            var isTransient = options.Retry.ShouldHandle;
+            options.Retry.ShouldHandle = args =>
+                args.Context.GetRequestMessage() is { } message
+                    && message.Options.TryGetValue(TokenRefreshService.NoRetryOption, out var noRetry)
+                    && noRetry
+                        ? ValueTask.FromResult(false)
+                        : isTransient(args);
         }
         else
         {
@@ -579,6 +869,14 @@ public static class AuthenticationServiceExtensions
             // The circuit breaker cannot be removed either; a predicate that never
             // considers any outcome a failure keeps the circuit permanently closed.
             options.CircuitBreaker.ShouldHandle = static _ => PredicateResult.False();
+
+            // The (inert) breaker is still validated: its sampling window must be at least twice
+            // the attempt timeout, or the pipeline fails to build for RequestTimeoutSeconds > 15.
+            var minimumSampling = TimeSpan.FromSeconds(resilience.RequestTimeoutSeconds * 2);
+            if (options.CircuitBreaker.SamplingDuration < minimumSampling)
+            {
+                options.CircuitBreaker.SamplingDuration = minimumSampling;
+            }
         }
     }
 
@@ -593,6 +891,14 @@ public static class AuthenticationServiceExtensions
         return services;
     }
 
+    /// <inheritdoc cref="AddPortaReferenceTokenAuthentication"/>
+    [Obsolete("Use AddPortaReferenceTokenAuthentication instead. This alias will be removed in 1.0.")]
+    public static IServiceCollection AddReferenceTokenAuthentication(
+        this IServiceCollection services,
+        Action<ReferenceTokenAuthOptions> configureOptions,
+        Action<HttpStandardResilienceOptions>? configureResilience = null)
+        => services.AddPortaReferenceTokenAuthentication(configureOptions, configureResilience);
+
     /// <summary>
     /// Adds reference token authentication services (for API-to-API scenarios).
     /// </summary>
@@ -602,7 +908,7 @@ public static class AuthenticationServiceExtensions
     /// the named <see cref="HttpClient"/>, services, and authentication provider only once.
     /// <para/>
     /// The named introspection <see cref="HttpClient"/> is registered via
-    /// <see cref="ReferenceTokenServiceExtensions.AddReferenceTokenService(IServiceCollection, Action{ReferenceTokenAuthOptions}?, Action{HttpClient}?, Action{HttpStandardResilienceOptions}?)"/>,
+    /// <see cref="ReferenceTokenServiceExtensions.AddPortaReferenceTokenService(IServiceCollection, Action{ReferenceTokenAuthOptions}?, Action{HttpClient}?, Action{HttpStandardResilienceOptions}?)"/>,
     /// whose standard resilience pipeline owns the effective timeouts
     /// (attempt timeout 10s, total request timeout 30s by default). If that method already
     /// registered the client, its resilience configuration wins and
@@ -612,7 +918,7 @@ public static class AuthenticationServiceExtensions
     /// <param name="configureOptions">Action to configure <see cref="ReferenceTokenAuthOptions"/></param>
     /// <param name="configureResilience">Optional action to configure the introspection client's resilience pipeline (timeouts, retries, circuit breaker)</param>
     /// <returns>The service collection for chaining</returns>
-    public static IServiceCollection AddReferenceTokenAuthentication(
+    public static IServiceCollection AddPortaReferenceTokenAuthentication(
         this IServiceCollection services,
         Action<ReferenceTokenAuthOptions> configureOptions,
         Action<HttpStandardResilienceOptions>? configureResilience = null)
@@ -625,13 +931,16 @@ public static class AuthenticationServiceExtensions
         // Idempotency guard: a second call would duplicate the plain AddScoped
         // registration below, running the provider twice per request through the
         // composite. (The named introspection client is guarded separately inside
-        // AddReferenceTokenService.)
+        // AddPortaReferenceTokenService.)
         if (services.Any(d => d.ServiceType == typeof(ReferenceTokenAuthenticationMarker)))
         {
             return services;
         }
 
         services.AddSingleton<ReferenceTokenAuthenticationMarker>();
+
+        services.AddPortaTokenHttpClient();
+        services.AddTokenMetadataTransportCheck();
 
         // Validate options up-front so a misconfigured BFF fails at boot - mirroring
         // the OIDC fail-at-boot posture - rather than rejecting every request at
@@ -651,14 +960,19 @@ public static class AuthenticationServiceExtensions
         // pipeline, configurable via configureResilience. Sharing the registration also
         // prevents a consumer combining both entry points from nesting a second
         // resilience handler on the same named client.
-        services.AddReferenceTokenService(configureResilience: configureResilience);
+        services.AddPortaReferenceTokenService(configureResilience: configureResilience);
 
         // ReferenceTokenService discovers the introspection endpoint via IDiscoveryService, which the
-        // low-level AddReferenceTokenService building block intentionally leaves to its consumer. A
+        // low-level AddPortaReferenceTokenService building block intentionally leaves to its consumer. A
         // reference-token-only BFF (provider or scheme) has no other path that registers it, so without
         // this the singleton introspection service can't be constructed and the BFF fails DI validation
         // at startup. TryAdd so it composes with the session/OIDC path that also registers it.
         services.TryAddSingleton<IDiscoveryService, DiscoveryService>();
+
+        // Cached introspection verdicts are protected with Data Protection. A host that only
+        // uses reference tokens has nothing else that registers it. Replicas need a shared key
+        // ring to read each other's entries; without one each replica introspects for itself.
+        services.AddDataProtection();
 
         // Shared introspection/binding/cache core. Used by both the provider (below) and the
         // PortaReferenceToken scheme; registering it here means either entry point works.
@@ -674,13 +988,13 @@ public static class AuthenticationServiceExtensions
     /// <summary>
     /// Registers reference-token (opaque token) authentication as a first-class ASP.NET Core
     /// authentication scheme (<see cref="PortaReferenceTokenDefaults.AuthenticationScheme"/>).
-    /// Unlike <see cref="AddReferenceTokenAuthentication"/> alone - which only resolves the backend
+    /// Unlike <see cref="AddPortaReferenceTokenAuthentication"/> alone - which only resolves the backend
     /// <c>AuthContext</c> in-pipeline - this populates <see cref="Microsoft.AspNetCore.Http.HttpContext.User"/>
     /// via the standard authentication middleware, so <c>RequireAuth()</c> and the per-endpoint
     /// principal gate work for opaque tokens with no consumer-side auth code.
     /// </summary>
     /// <remarks>
-    /// The scheme and the in-pipeline reference-token provider (<c>AddReferenceTokenAuthentication</c>) share
+    /// The scheme and the in-pipeline reference-token provider (<c>AddPortaReferenceTokenAuthentication</c>) share
     /// one authenticator, so an opaque token is introspected at most once per
     /// request. The scheme registers additively and becomes the default scheme only when no other
     /// default has been set, so a reference-token-only BFF needs nothing more while a multi-frontend BFF
@@ -706,7 +1020,7 @@ public static class AuthenticationServiceExtensions
         // Reuse the existing wiring: options binding/validation, introspection HttpClient + service,
         // the shared authenticator, and the in-pipeline provider (so outbound AuthContext is
         // populated identically to the provider-only path).
-        services.AddReferenceTokenAuthentication(configureOptions, configureResilience);
+        services.AddPortaReferenceTokenAuthentication(configureOptions, configureResilience);
 
         // Idempotency guard: a second AddScheme() for the same name throws at the first authenticate.
         if (services.Any(d => d.ServiceType == typeof(PortaReferenceTokenSchemeMarker)))
@@ -792,6 +1106,17 @@ public static class AuthenticationServiceExtensions
         }
 
         services.AddSingleton<PortaJwtAuthenticationMarker>();
+
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IValidateOptions<JwtBearerAuthOptions>, JwtBearerAuthOptionsValidator>());
+        services.AddOptions<JwtBearerAuthOptions>().ValidateOnStart();
+        services.AddTokenMetadataTransportCheck();
+
+        // Before AddJwtBearer, for the reason given in AddCookieAndOidcAuthentication. This
+        // client only fetches the discovery document and the signing keys.
+        services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme)
+            .PostConfigure(jwtOptions => jwtOptions.Backchannel ??= CreateIdpBackchannel(
+                jwtOptions.BackchannelHttpHandler, jwtOptions.BackchannelTimeout));
 
         services.AddAuthentication()
             .AddJwtBearer();
@@ -892,15 +1217,15 @@ public static class AuthenticationServiceExtensions
 
     /// <summary>
     /// Marker registration recording that <see cref="AddPortaAuthenticationCore"/> has
-    /// already run, making repeated <c>AddPortaAuthentication</c> calls (including via
-    /// <c>AddPortaOidcAuth</c>) no-ops for service registration (options configuration
+    /// already run, making repeated <c>AddPortaAuthentication</c> calls no-ops for
+    /// service registration (options configuration
     /// still composes).
     /// </summary>
     private sealed class PortaAuthenticationMarker;
 
     /// <summary>
     /// Marker registration recording that
-    /// <see cref="AddReferenceTokenAuthentication(IServiceCollection, Action{ReferenceTokenAuthOptions}, Action{HttpStandardResilienceOptions})"/>
+    /// <see cref="AddPortaReferenceTokenAuthentication(IServiceCollection, Action{ReferenceTokenAuthOptions}, Action{HttpStandardResilienceOptions})"/>
     /// has already run, making repeated calls no-ops for service registration
     /// (options configuration still composes).
     /// </summary>
@@ -912,7 +1237,7 @@ public static class AuthenticationServiceExtensions
     /// has already run, making repeated calls no-ops for service registration
     /// (options configuration still composes).
     /// </summary>
-    private sealed class PortaJwtAuthenticationMarker;
+    internal sealed class PortaJwtAuthenticationMarker;
 
     /// <summary>
     /// Marker registration recording that

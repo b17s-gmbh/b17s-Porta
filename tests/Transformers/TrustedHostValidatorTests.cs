@@ -166,13 +166,33 @@ public class TrustedHostValidatorTests
     [Fact]
     public void IsTrusted_UserInfoPrefix_DoesNotMatchCleanPattern()
     {
-        // GetLeftPart(Authority) keeps the userinfo, so the compared authority is
-        // `https://evil.com@api.example.com` - it does NOT match the userinfo-less
-        // trusted pattern even though the real host is trusted. Fail closed: a URL
-        // carrying embedded credentials must be added to the trust list verbatim.
+        // A URL carrying userinfo is never trusted, even when its real host is: embedded
+        // credentials in a backend URL are how host confusion is attempted. Fail closed.
         var validator = Build("https://api.example.com");
 
         Assert.False(validator.IsTrusted("https://evil.com@api.example.com/api"));
+    }
+
+    [Theory]
+    [InlineData("http://svc-*", "http://svc-a@[2001:db8::1]/x")]
+    [InlineData("https://api.example.com:*", "https://api.example.com:x@evilhost/x")]
+    [InlineData("http://svc-*", "http://svc-a@attacker.example/x")]
+    public void IsTrusted_WildcardAtTheEnd_IsNotSatisfiedByUserInfo(string pattern, string url)
+    {
+        // The wildcard used to be matched against a string that still contained the userinfo,
+        // so `svc-a@...` satisfied `svc-*` while the request went to the host behind the '@'.
+        var validator = Build(pattern);
+
+        Assert.False(validator.IsTrusted(url));
+    }
+
+    [Theory]
+    [InlineData("http://svc-*", "http://svc-orders/x", true)]
+    [InlineData("https://api.example.com:*", "https://api.example.com:8443/x", true)]
+    [InlineData("http://svc-*", "http://svc-a.attacker.example/x", false)]
+    public void IsTrusted_WildcardAtTheEnd_MatchesOneLabelOrPort(string pattern, string url, bool expected)
+    {
+        Assert.Equal(expected, Build(pattern).IsTrusted(url));
     }
 
     // Port pivot: a trusted host on an unexpected port is a different authority and must

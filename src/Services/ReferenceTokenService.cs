@@ -25,6 +25,10 @@ internal sealed class ReferenceTokenService(
 {
     private const string SignerSlot = "ReferenceTokenAuth";
 
+    // An introspection response is a few hundred bytes; ten seconds is ample for a body whose
+    // headers have already arrived.
+    private static readonly TimeSpan BodyReadTimeout = TimeSpan.FromSeconds(10);
+
     // private_key_jwt key material, parsed once per configured value (reloads swap it).
     private readonly ClientAssertionSignerCache _signers = new();
 
@@ -115,7 +119,9 @@ internal sealed class ReferenceTokenService(
 
         request.Content = new FormUrlEncodedContent(payload);
 
-        var response = await httpClient.SendAsync(request, cancellationToken);
+        // ResponseHeadersRead: without it HttpClient buffers the whole body before returning, so
+        // the size cap below would be checked against a response already held in memory.
+        using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
 
         if (!response.IsSuccessStatusCode)
         {
@@ -140,12 +146,17 @@ internal sealed class ReferenceTokenService(
 
         // Defend against a missing or under-reported Content-Length (e.g. chunked transfer):
         // read with a hard cap rather than trusting the advertised length.
-        var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        // The client's resilience timeouts end with the response headers (ResponseHeadersRead);
+        // from here on only this bounds an IdP that stops sending mid-body.
+        using var bodyTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        bodyTimeout.CancelAfter(BodyReadTimeout);
+
+        var stream = await response.Content.ReadAsStreamAsync(bodyTimeout.Token);
         await using var _ = stream.ConfigureAwait(false);
         using var buffer = new MemoryStream();
         var chunk = new byte[8192];
         int bytesRead;
-        while ((bytesRead = await stream.ReadAsync(chunk, cancellationToken)) > 0)
+        while ((bytesRead = await stream.ReadAsync(chunk, bodyTimeout.Token)) > 0)
         {
             if (buffer.Length + bytesRead > MaxIntrospectionResponseBytes)
             {

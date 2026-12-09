@@ -23,7 +23,7 @@ namespace b17s.Porta.Transformers;
 /// </code>
 /// </para>
 /// <para>
-/// <b>✅ GOOD - Parallel execution (forward <c>ct</c> so a sibling failure aborts in-flight calls):</b>
+/// <b>✅ GOOD - Parallel execution (forward <c>ct</c> so the calls stop when the request is aborted):</b>
 /// <code>
 /// var results = await CallBackendsInParallelSafeAsync&lt;object&gt;([
 ///     async ct => (await CallNamedBackendAsync&lt;UserInfo&gt;("UserInfo", context, cancellationToken: ct)).Value,
@@ -61,8 +61,8 @@ public abstract class MultiBackendTransformer<TRequest, TResponse> : Transformer
     /// <param name="routeValues">Optional additional route values for URL interpolation</param>
     /// <param name="cancellationToken">
     /// Optional cancellation token; defaults to <c>context.CancellationToken</c> when null. Forward the
-    /// token a <see cref="CallBackendsInParallelAsync{TResult}"/> call passes you so a sibling failure
-    /// actually aborts this in-flight backend request - otherwise the call ignores that cancellation.
+    /// token a <see cref="CallBackendsInParallelAsync{TResult}"/> call passes you so a sibling that
+    /// throws actually aborts this in-flight backend request - otherwise the call ignores that cancellation.
     /// </param>
     /// <returns>The backend result</returns>
     protected Task<BackendResult<TBackendResponse>> CallNamedBackendAsync<TBackendRequest, TBackendResponse>(
@@ -90,9 +90,9 @@ public abstract class MultiBackendTransformer<TRequest, TResponse> : Transformer
     /// </summary>
     /// <param name="calls">
     /// The backend calls to execute - all will be started immediately. Each call receives a
-    /// linked <see cref="CancellationToken"/> that is cancelled as soon as any sibling call
-    /// fails; forward it (e.g. <c>CallNamedBackendAsync(..., cancellationToken: ct)</c>) so
-    /// in-flight backend requests are aborted on first failure.
+    /// linked <see cref="CancellationToken"/> that is cancelled as soon as a sibling call
+    /// throws; forward it (e.g. <c>CallNamedBackendAsync(..., cancellationToken: ct)</c>) so
+    /// in-flight backend requests are aborted at that point.
     /// </param>
     /// <param name="context">The transformer context</param>
     /// <returns>Array of results in the same order as the calls</returns>
@@ -102,12 +102,27 @@ public abstract class MultiBackendTransformer<TRequest, TResponse> : Transformer
     /// equals the slowest call, not the sum of all calls.
     /// </para>
     /// <para>
-    /// Use this when all calls must succeed. If any call fails, the linked token is cancelled
-    /// so siblings can stop early instead of running to completion in the background.
+    /// Siblings are cancelled, and the failure rethrown, only when a call <b>throws</b>. A backend
+    /// error does not throw: <c>CallNamedBackendAsync</c> and <c>CallSpecificBackendAsync</c>
+    /// report an HTTP error status, a timeout or a network error as a failed
+    /// <see cref="BackendResult{T}"/> (<c>IsSuccess == false</c>). A call written as
+    /// <c>(await CallNamedBackendAsync&lt;T&gt;(...)).Value</c> therefore yields <c>null</c> for a
+    /// backend that answered 500: no sibling is cancelled and nothing is thrown. Where all calls
+    /// must succeed, check the result inside the call and throw when it is not successful:
+    /// <code>
+    /// async ct =>
+    /// {
+    ///     var result = await CallNamedBackendAsync&lt;UserInfo&gt;("UserInfo", context, cancellationToken: ct);
+    ///     return result.IsSuccess ? result.Value : throw new HttpRequestException(result.Error);
+    /// }
+    /// </code>
     /// For partial failure tolerance, use <see cref="CallBackendsInParallelSafeAsync{TResult}"/> instead.
     /// </para>
     /// </remarks>
-    /// <exception cref="Exception">Throws if any backend call fails</exception>
+    /// <exception cref="Exception">
+    /// The first exception a call threw, after its siblings were cancelled. A failed
+    /// <see cref="BackendResult{T}"/> is not an exception and is returned like any other value.
+    /// </exception>
     protected Task<TResult[]> CallBackendsInParallelAsync<TResult>(
         IEnumerable<Func<CancellationToken, Task<TResult>>> calls,
         TransformerContext context)
@@ -123,6 +138,8 @@ public abstract class MultiBackendTransformer<TRequest, TResponse> : Transformer
     /// request's <see cref="CancellationToken"/>; this overload does <i>not</i> cancel siblings
     /// on individual failures because partial success is the goal. A genuine request cancellation
     /// (client disconnect / fired deadline) is <i>not</i> swallowed - it aborts the whole aggregation.
+    /// Neither is a route value the URL interpolation rejects (path traversal, encoded
+    /// separators): that is a bad request, and the endpoint answers 400.
     /// </param>
     /// <param name="context">The transformer context</param>
     /// <returns>Array of results (null for failed calls) in the same order as the calls</returns>
@@ -169,8 +186,8 @@ public abstract class MultiBackendTransformer<TRequest, TResponse> : Transformer
     /// <param name="audience">Target audience for token exchange</param>
     /// <param name="cancellationToken">
     /// Optional cancellation token; defaults to <c>context.CancellationToken</c> when null. Forward the
-    /// token a <see cref="CallBackendsInParallelAsync{TResult}"/> call passes you so a sibling failure
-    /// actually aborts this in-flight backend request.
+    /// token a <see cref="CallBackendsInParallelAsync{TResult}"/> call passes you so a sibling that
+    /// throws actually aborts this in-flight backend request.
     /// </param>
     /// <returns>The backend result</returns>
     protected Task<BackendResult<TBackendResponse>> CallSpecificBackendAsync<TBackendRequest, TBackendResponse>(
@@ -220,7 +237,7 @@ public abstract class MultiBackendTransformer<TRequest, TResponse> : Transformer
 /// </code>
 /// </para>
 /// <para>
-/// <b>✅ GOOD - Parallel execution (forward <c>ct</c> so a sibling failure aborts in-flight calls):</b>
+/// <b>✅ GOOD - Parallel execution (forward <c>ct</c> so the calls stop when the request is aborted):</b>
 /// <code>
 /// var results = await CallBackendsInParallelSafeAsync&lt;object&gt;([
 ///     async ct => (await CallNamedBackendAsync&lt;UserInfo&gt;("UserInfo", context, cancellationToken: ct)).Value,
@@ -257,8 +274,8 @@ public abstract class MultiBackendTransformer<TResponse> : TransformerBase<TResp
     /// <param name="routeValues">Optional additional route values for URL interpolation</param>
     /// <param name="cancellationToken">
     /// Optional cancellation token; defaults to <c>context.CancellationToken</c> when null. Forward the
-    /// token a <see cref="CallBackendsInParallelAsync{TResult}"/> call passes you so a sibling failure
-    /// actually aborts this in-flight backend request - otherwise the call ignores that cancellation.
+    /// token a <see cref="CallBackendsInParallelAsync{TResult}"/> call passes you so a sibling that
+    /// throws actually aborts this in-flight backend request - otherwise the call ignores that cancellation.
     /// </param>
     /// <returns>The backend result</returns>
     protected Task<BackendResult<TBackendResponse>> CallNamedBackendAsync<TBackendRequest, TBackendResponse>(
@@ -286,9 +303,9 @@ public abstract class MultiBackendTransformer<TResponse> : TransformerBase<TResp
     /// </summary>
     /// <param name="calls">
     /// The backend calls to execute - all will be started immediately. Each call receives a
-    /// linked <see cref="CancellationToken"/> that is cancelled as soon as any sibling call
-    /// fails; forward it (e.g. <c>CallNamedBackendAsync(..., cancellationToken: ct)</c>) so
-    /// in-flight backend requests are aborted on first failure.
+    /// linked <see cref="CancellationToken"/> that is cancelled as soon as a sibling call
+    /// throws; forward it (e.g. <c>CallNamedBackendAsync(..., cancellationToken: ct)</c>) so
+    /// in-flight backend requests are aborted at that point.
     /// </param>
     /// <param name="context">The transformer context</param>
     /// <returns>Array of results in the same order as the calls</returns>
@@ -298,12 +315,27 @@ public abstract class MultiBackendTransformer<TResponse> : TransformerBase<TResp
     /// equals the slowest call, not the sum of all calls.
     /// </para>
     /// <para>
-    /// Use this when all calls must succeed. If any call fails, the linked token is cancelled
-    /// so siblings can stop early instead of running to completion in the background.
+    /// Siblings are cancelled, and the failure rethrown, only when a call <b>throws</b>. A backend
+    /// error does not throw: <c>CallNamedBackendAsync</c> and <c>CallSpecificBackendAsync</c>
+    /// report an HTTP error status, a timeout or a network error as a failed
+    /// <see cref="BackendResult{T}"/> (<c>IsSuccess == false</c>). A call written as
+    /// <c>(await CallNamedBackendAsync&lt;T&gt;(...)).Value</c> therefore yields <c>null</c> for a
+    /// backend that answered 500: no sibling is cancelled and nothing is thrown. Where all calls
+    /// must succeed, check the result inside the call and throw when it is not successful:
+    /// <code>
+    /// async ct =>
+    /// {
+    ///     var result = await CallNamedBackendAsync&lt;UserInfo&gt;("UserInfo", context, cancellationToken: ct);
+    ///     return result.IsSuccess ? result.Value : throw new HttpRequestException(result.Error);
+    /// }
+    /// </code>
     /// For partial failure tolerance, use <see cref="CallBackendsInParallelSafeAsync{TResult}"/> instead.
     /// </para>
     /// </remarks>
-    /// <exception cref="Exception">Throws if any backend call fails</exception>
+    /// <exception cref="Exception">
+    /// The first exception a call threw, after its siblings were cancelled. A failed
+    /// <see cref="BackendResult{T}"/> is not an exception and is returned like any other value.
+    /// </exception>
     protected Task<TResult[]> CallBackendsInParallelAsync<TResult>(
         IEnumerable<Func<CancellationToken, Task<TResult>>> calls,
         TransformerContext context)
@@ -319,6 +351,8 @@ public abstract class MultiBackendTransformer<TResponse> : TransformerBase<TResp
     /// request's <see cref="CancellationToken"/>; this overload does <i>not</i> cancel siblings
     /// on individual failures because partial success is the goal. A genuine request cancellation
     /// (client disconnect / fired deadline) is <i>not</i> swallowed - it aborts the whole aggregation.
+    /// Neither is a route value the URL interpolation rejects (path traversal, encoded
+    /// separators): that is a bad request, and the endpoint answers 400.
     /// </param>
     /// <param name="context">The transformer context</param>
     /// <returns>Array of results (null for failed calls) in the same order as the calls</returns>
@@ -365,8 +399,8 @@ public abstract class MultiBackendTransformer<TResponse> : TransformerBase<TResp
     /// <param name="audience">Target audience for token exchange</param>
     /// <param name="cancellationToken">
     /// Optional cancellation token; defaults to <c>context.CancellationToken</c> when null. Forward the
-    /// token a <see cref="CallBackendsInParallelAsync{TResult}"/> call passes you so a sibling failure
-    /// actually aborts this in-flight backend request.
+    /// token a <see cref="CallBackendsInParallelAsync{TResult}"/> call passes you so a sibling that
+    /// throws actually aborts this in-flight backend request.
     /// </param>
     /// <returns>The backend result</returns>
     protected Task<BackendResult<TBackendResponse>> CallSpecificBackendAsync<TBackendRequest, TBackendResponse>(
@@ -419,7 +453,7 @@ internal static class MultiBackendCalls
         CancellationToken? cancellationToken)
     {
         // Honour an explicit token (e.g. the linked token from CallBackendsInParallelAsync) so a
-        // sibling failure can abort this call; fall back to the request token when none is passed.
+        // sibling that throws can abort this call; fall back to the request token when none is passed.
         var ct = cancellationToken ?? context.CancellationToken;
 
         var namedBackends = GetNamedBackends(context);
@@ -446,25 +480,52 @@ internal static class MultiBackendCalls
         TransformerContext context)
     {
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
-        var tasks = calls.Select(call => call(linkedCts.Token)).ToArray();
+        Exception? firstFailure = null;
+
+        // Each call cancels its siblings the moment it throws (a failed BackendResult it merely
+        // returns is a value like any other and cancels nothing). Waiting for Task.WhenAll to report
+        // the failure would be too late: WhenAll only completes once every call has finished, so
+        // the siblings would run to the end against their backends first.
+        async Task<TResult> RunAsync(Func<CancellationToken, Task<TResult>> call)
+        {
+            try
+            {
+                return await call(linkedCts.Token);
+            }
+            catch (Exception ex)
+            {
+                if (Interlocked.CompareExchange(ref firstFailure, ex, null) is null)
+                {
+                    await linkedCts.CancelAsync();
+                }
+
+                throw;
+            }
+        }
+
+        var tasks = calls.Select(RunAsync).ToArray();
         try
         {
             return await Task.WhenAll(tasks);
         }
-        catch
+        catch (Exception ex)
         {
-            // Cancel siblings on first failure so they stop burning backend connections
-            // instead of running fire-and-forget. Then observe their completion to avoid
-            // leaving unobserved exceptions on the finalizer thread.
-            linkedCts.Cancel();
-            try { await Task.WhenAll(tasks); }
-            catch (Exception siblingEx)
+            foreach (var task in tasks)
             {
-                // The first failure is rethrown below; this only drains sibling tasks to
-                // avoid unobserved exceptions. Breadcrumb at Debug, type only (backend
-                // exception messages can carry URLs/secrets).
-                TransformerLogging.SiblingTaskFaultObserved(context.Logger, siblingEx.GetType().Name);
+                // Breadcrumb at Debug, type only (backend exception messages can carry URLs/secrets).
+                if (task.Exception?.InnerException is { } siblingEx && !ReferenceEquals(siblingEx, firstFailure))
+                {
+                    TransformerLogging.SiblingTaskFaultObserved(context.Logger, siblingEx.GetType().Name);
+                }
             }
+
+            // WhenAll surfaces the first failed task by position, which may be a sibling that was
+            // merely cancelled. Report the failure that caused the cancellation.
+            if (firstFailure is not null && !ReferenceEquals(firstFailure, ex))
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstFailure).Throw();
+            }
+
             throw;
         }
     }
@@ -485,6 +546,13 @@ internal static class MultiBackendCalls
                 // per-call failure to mask as null - that would manufacture an all-nulls "success"
                 // for a dead request. Propagate it so the whole aggregation aborts, matching the
                 // strict variant, AggregatingTransformer, and BackendCaller.
+                throw;
+            }
+            catch (InvalidRouteValueException)
+            {
+                // A route value that tried to leave the backend URL (traversal, smuggled
+                // separators) is a bad request, not a failed call: the endpoint answers 400 rather
+                // than 200 with this result missing. Matches AggregatingTransformer.
                 throw;
             }
             catch (Exception ex)

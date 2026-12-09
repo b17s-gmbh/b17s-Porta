@@ -14,16 +14,20 @@ GET /signin-oidc →  framework handler:
                     ├─ exchanges code for tokens at the IdP
                     ├─ validates id_token (signature, iss, aud, exp, nonce)
                     ├─ raises OnTokenValidated
-                    │   └─ b17s.Porta: registers session + stores encrypted refresh token
-                    └─ SignInAsync(Cookie scheme)
-                        └─ DistributedCacheTicketStore: tokens persisted server-side
-                            cookie carries only an opaque ticket id
+                    │   └─ b17s.Porta: assigns the session id and a per-login id
+                    ├─ queries UserInfo (when enabled), raises OnTicketReceived
+                        └─ b17s.Porta: registers session + stores encrypted refresh token,
+                           then SignInAsync(Cookie scheme) and the redirect
+                            └─ DistributedCacheTicketStore: tokens persisted server-side
+                                cookie carries only an opaque ticket id
+                    on failure before the sign-in: raises OnRemoteFailure
+                        └─ b17s.Porta: restart, error page or 400 (see "Sign-in failures")
 
 POST /bff/logout →  SignOutAsync(Cookie + OIDC schemes)
                     ├─ b17s.Porta: revokes refresh token at IdP (RFC 7009)
                     └─ framework redirects to IdP end-session endpoint
-                    (POST required - a GET would be CSRF-able if the cookie
-                     is relaxed to SameSite=Lax)
+                    (POST required - a GET would be CSRF-able, the session
+                     cookie is SameSite=Lax)
 ```
 
 ## SPAs and expired sessions
@@ -97,7 +101,7 @@ builder.Services.AddPortaAuthentication(builder.Configuration);
     "SessionTimeoutInMin": 60,
     "Cookie": {
       "SecurePolicy": "Always",
-      "SameSite": "Strict",
+      "SameSite": "Lax",
       "ExpireTimeSpanMinutes": 60,
       "SlidingExpiration": false
     },
@@ -113,7 +117,7 @@ builder.Services.AddPortaAuthentication(builder.Configuration);
 - `AddAuthentication().AddCookie().AddOpenIdConnect()` with options bound from configuration.
 - `DistributedCacheTicketStore` as the cookie scheme's `SessionStore`.
 - `AddDistributedMemoryCache()` as a fallback (real Redis/Valkey wins via `TryAddSingleton`).
-- `AddDataProtection()` with `ApplicationName` and `KeyLifetimeDays`.
+- `AddDataProtection()`, with `ApplicationName` and `KeyLifetimeDays` when set. Values the app configures itself on `AddDataProtection()` are kept otherwise.
 - `IAccessTokenRefreshService`, `ISessionManagementService`, `ITokenRefreshService`, `ITokenRevocationService`, `ITokenExchangeService`.
 
 For production, layer Redis on top:
@@ -180,11 +184,49 @@ If no destination is supplied at all, `OidcLoginOptions.DefaultRedirectUri` is u
 
 Scope and PKCE come from `SessionAuthentication` config; there are no `OidcLoginOptions.AdditionalScopes` / `UsePkce` knobs at the endpoint level.
 
+The scope the sign-in actually requested - after any change an `OnRedirectToIdentityProvider` handler made - is stored with the session, and every refresh of that session's tokens asks for exactly that scope. A refresh may not ask for more than was granted (RFC 6749 §6), so a scope added to `SessionAuthentication:Scope` later takes effect at each user's next sign-in; existing sessions keep refreshing with the scope they were granted instead of failing with `invalid_scope`. This works with every OpenID Connect provider without configuration, including those that require `scope` on the refresh grant (Microsoft Entra ID).
+
+## Sign-in failures
+
+The framework handler rejects a callback on `/signin-oidc` for reasons that are mostly ordinary browser behavior, not faults. Porta answers them in `OnRemoteFailure` so they do not surface as unhandled exceptions (HTTP 500).
+
+| `reason` | What happened | Response |
+| --- | --- | --- |
+| `correlation_failed` | The callback arrived without its correlation cookie: the user spent longer on the IdP page than the cookie lives (15 minutes by default - `RemoteAuthenticationTimeout`), finished the login in a different browser or in-app webview, or went back to / reloaded a callback that was already consumed. | Already signed in → redirect to the original destination. Otherwise the sign-in is restarted **once**; a second failure is terminal. |
+| `invalid_callback` | No `state`, or a `state` this application did not issue: crawlers, link scanners, truncated URLs. | Terminal. |
+| `access_denied` | The IdP reported that the user cancelled or was refused. | Terminal. |
+| `idp_error` | The IdP returned any other `error`. | Terminal. |
+| `sign_in_failed` | Everything after a valid callback: code exchange, id_token validation, back-channel outage. | Terminal. |
+
+A terminal failure is answered according to `SessionAuthentication:SignInFailure:ErrorPath`:
+
+- **Set** (recommended for anything users see): `302` to `ErrorPath?error=<reason>`. Render a page there that explains the failure and links to the login endpoint. The page must be reachable anonymously.
+- **Unset** (default): `correlation_failed`, `invalid_callback`, `access_denied` and `idp_error` get a `400` `application/problem+json` (`type` = `urn:porta:sign-in-failed`, with `error` and `login`). Only `sign_in_failed` stays unhandled and reaches your exception handler as before, so it keeps showing up as a server error. An `error` parameter on the callback is not proof of an IdP fault - any caller can attach one to its own sign-in - which is why `idp_error` is answered as a client error; watch `porta.auth.signin_failures` with `reason` = `idp_error` to notice a real IdP problem such as a misconfigured scope.
+
+```json
+{
+  "SessionAuthentication": {
+    "SignInFailure": {
+      "RestartOnCorrelationFailure": true,
+      "ErrorPath": "/login-failed"
+    }
+  }
+}
+```
+
+**The restart** is a fresh challenge with new state, nonce and PKCE; the rejected callback's `code` is never redeemed, so the login-CSRF protection correlation provides is unaffected. Only the post-login destination is carried over, and only when it is a relative path: a state that failed correlation is not bound to this browser, so an absolute destination in it is replaced by `/`. Custom `AuthenticationProperties.Items` of the original challenge are not carried over. A callback that carries an IdP `error` is never restarted, even without its correlation cookie; it is reported as `access_denied` / `idp_error`. With an IdP SSO session the user notices nothing. The "already restarted" marker travels in the state, not in a cookie, so a browser that drops cookies cannot loop.
+
+The "already signed in" shortcut depends on the session cookie arriving with the callback. With `Cookie.SameSite` = `Strict` and an IdP on another site the browser withholds it, so a replayed callback is restarted instead: the user still ends up signed in, through a second IdP round trip and a second session record.
+
+**Diagnostics.** Every rejected callback is logged once under the category `b17s.Porta.Auth.SignInFailure` (event `Porta/12000`): `Information` when recovered, `Warning` for caller-caused terminal failures, `Error` with the exception for `sign_in_failed`. The entry carries the reason, the outcome, whether the sign-in had already been restarted once, and the HTTP method. The `porta.auth.signin_failures` counter (tags `reason`, `outcome`) tracks the same events; `outcome` = `rejected` / `error_page` with `reason` = `correlation_failed` is the number of users who actually saw an error.
+
+**Customizing.** Porta attaches its `OnTokenValidated`, `OnTicketReceived`, `OnRedirectToIdentityProvider` and `OnRemoteFailure` handlers in `PostConfigure` and chains them after whatever is registered by then. A handler you assign through `Configure<OpenIdConnectOptions>` - before or after `AddPortaAuthentication` - therefore runs first and is never overwritten, and Porta steps aside when it sets a result (`HandleResponse()`, `SkipHandler()`, `Fail(...)`). Only a handler assigned in your own `PostConfigure` registered after `AddPortaAuthentication` replaces Porta's; capture and call the previous delegate there to keep both. Porta's `OnTicketReceived` handler ends the session of the auth cookie the request arrived with and registers the new session; the OIDC handler signs the user in right after it. Setting `OpenIdConnectOptions.EventsType`, or assigning a new `options.Events` object in such a `PostConfigure`, drops all of Porta's handlers - sessions are then not registered. Add handlers to the existing `options.Events` instead.
+
 ## UseOidcLogout
 
 Thin shim: validates `redirect_uri`, optionally revokes the refresh token at the IdP, then triggers the framework's sign-out flow.
 
-**HTTP method:** the endpoint only accepts `POST` and returns `405 Method Not Allowed` with `Allow: POST` otherwise. This blocks CSRF logout via `<img src="…/bff/logout">` - Porta defaults the auth cookie to `SameSite=Strict`, but if an operator relaxes it to `Lax` the cookie attaches to top-level GETs, and global logout would then revoke the user's refresh token at the IdP as an attacker-triggered side effect.
+**HTTP method:** the endpoint only accepts `POST` and returns `405 Method Not Allowed` with `Allow: POST` otherwise. This blocks CSRF logout via `<img src="…/bff/logout">` - the auth cookie defaults to `SameSite=Lax` and therefore attaches to top-level GETs, so a logout by GET would revoke the user's refresh token at the IdP as an attacker-triggered side effect.
 
 **Antiforgery:** by default the endpoint also requires a valid ASP.NET antiforgery token on the POST. This is defense-in-depth on top of the method gate: if an operator later flips the auth cookie to `SameSite=None` (cross-site embedded scenarios), a cross-origin POST would attach the cookie and trigger logout + IdP-side revocation as a side effect. The antiforgery token closes that window. See [Antiforgery for browser callers](#antiforgery-for-browser-callers) below.
 
@@ -296,6 +338,8 @@ Both `UseOidcLogin` and `UseOidcLogout` validate any client-supplied `redirect_u
 - **Relative URIs** (`/path`) are accepted as same-origin. **Protocol-relative URIs** (`//host/...`) and backslash variants (`/\host/...`) are rejected with HTTP 400 - these resolve to an external origin in browsers.
 - **Absolute URIs** must use `https://`, except loopback hosts (`localhost` / `127.0.0.0/8` / `::1`) which may use HTTP. Loopback is **not** accepted unless `AllowLocalhost = true` (default `false`); in docker/sidecar deployments a permissive loopback fallback is exploitable.
 - **Same-origin** matches require both host AND port equality. A redirect to `app.example.com:8443` is not same-origin with a request to `app.example.com` (HTTPS default :443).
+- A backslash or a control character anywhere in the value is rejected: browsers read `` as `/` and strip TAB/CR/LF before parsing, so such values can resolve to another origin.
+- `sign-return-url` accepts relative paths and `AllowedRedirectHosts` only. An absolute URL that merely matches the `Host` header of the signing request is refused, because the token is redeemed later by a different caller.
 - Hosts must match the request origin or appear in `AllowedRedirectHosts`. Entries may be a bare hostname (any port matches) or `host:port` to pin a specific port. Hostnames are compared in IDN/punycode form and are case-insensitive - `müller.example` and `xn--mller-kva.example` are treated as equal.
 
 ## UseOidcBackChannelLogout
@@ -324,7 +368,9 @@ Flow:
 2. IdP POSTs a signed `logout_token` JWT to this endpoint.
 3. Middleware validates the JWT signature against the IdP's JWKS (via the shared `JwtValidationHelper`). If the token's signing key is missing from the cached JWKS — typically after an IdP signing-key rollover — the metadata is re-fetched and validation retried once, so IdP-initiated logouts keep working across key rotations. Forced re-fetches are throttled to one per authority per 30 seconds, since this endpoint is anonymous and the trigger (an unknown `kid`) is attacker-controllable.
 4. Validates the `events` claim contains the back-channel logout event type.
-5. Extracts `sid` (session ID) or `sub` and calls `ISessionManagementService.TerminateSessionAsync(...)`.
+5. Extracts `sid` (session ID) or `sub` and calls `ISessionManagementService.TerminateSessionAsync(...)`. A token with a `sid` ends that session; a token with only a `sub` ends every session of that user.
+
+**IdPs that send no `sid` in the id_token.** Porta registers a session under the `sid` of its id_token. Where the id_token carries none, the session gets an id of Porta's own, the `sid` of a later logout token matches nothing, and the logout is answered with `200` while the session stays alive. Fix it at the IdP first: ZITADEL issues `sid` in id_tokens since late 2024 (update), Okta only when session details are enabled for the app. Where that is not possible, set `TerminateAllSessionsOfSubject = true`: a logout token that carries a `sub` then ends every session of that user. The price is that a back-channel logout signs the user out on all devices, not only in the session the IdP ended.
 
 **Register with your IdP:** Configure your IdP to send back-channel logout requests to this endpoint URL.
 
@@ -338,7 +384,8 @@ Flow:
 | `ValidateAudience` | `true` | Validate the `aud` claim against the configured client. |
 | `MaxRequestBodyBytes` | `64 KB` | Maximum allowed `Content-Length`. The endpoint is anonymous, so this caps memory an unauthenticated caller can force the server to buffer; a spec-compliant logout_token is only a few KB. |
 | `MaxLogoutTokenLength` | `16 KB` | Maximum allowed length of the `logout_token` string itself, in characters. Bounds JWT-validator work for obviously-oversized tokens. |
-| `RequireLogoutTypHeader` | `true` | Require the JWT header to carry `typ: logout+jwt` per OIDC Back-Channel Logout 1.0 §2.4. Primary defense against an attacker presenting a signed `id_token` or `access_token` from the same issuer/audience. Disable only for legacy IdPs that mint logout tokens with `typ: JWT` or no `typ`. |
+| `RequireLogoutTypHeader` | `true` | Require the JWT header to carry `typ: logout+jwt` (recommended by OIDC Back-Channel Logout 1.0 §2.4; compared case-insensitively, `application/logout+jwt` is accepted). Primary defense against an attacker presenting a signed `id_token` or `access_token` from the same issuer/audience. Disable only for legacy IdPs that mint logout tokens with `typ: JWT` or no `typ`. |
+| `TerminateAllSessionsOfSubject` | `false` | A logout token that carries a `sub` ends every session of that user, also when it names one session by `sid`. For IdPs that send no `sid` in the id_token (see above). |
 | `MaxReplayCacheTtl` | `24 hours` | Upper bound on how long a consumed `jti` is kept in the replay cache (TTL is otherwise `(token.ValidTo - UtcNow) + ClockSkew`). Defends against a misconfigured IdP that mints tokens without `exp` from pinning entries indefinitely. |
 
 **Startup fail-fast.** `ValidateSignature`, `ValidateIssuer`, and `ValidateAudience` default to `true` and exist only as a Development debugging affordance. `UseOidcBackChannelLogout` throws `OptionsValidationException` at startup if any of them is `false` and `IHostEnvironment.IsDevelopment()` is `false`.
@@ -349,8 +396,9 @@ By default, ASP.NET Core's cookie auth handler stores tokens in the cookie itsel
 
 `AddPortaAuthentication` instead registers a `DistributedCacheTicketStore` as the cookie scheme's `SessionStore`:
 
-- Cookie carries only an opaque ticket id (~32 bytes): the IdP-issued `sid` claim when present, otherwise a generated `Guid.NewGuid("N")`.
-- The actual `AuthenticationTicket` (with tokens) is serialized via `TicketSerializer.Default`, encrypted via `IDataProtector` with purpose `"Porta.AuthTickets.v1"`, and written to `IDistributedCache` under `porta:auth_ticket:{id}`.
+- Cookie carries only an opaque ticket key: 32 random bytes, generated for every sign-in and never reused. A sign-in that arrives with an auth cookie gets a key of its own, and that cookie's session is ended right before the new sign-in is stored, so a cookie planted in the browser beforehand cannot end up naming the new session (session fixation). A sign-in that fails earlier - correlation, code exchange, token validation - leaves that session as it was; if storing the new ticket fails after that point, the request ends with an error and the earlier session is gone.
+- The actual `AuthenticationTicket` (with tokens) is serialized via `TicketSerializer.Default`, encrypted via `IDataProtector` with purpose `"Porta.AuthTickets.v1"` plus the ticket key, and written to `IDistributedCache` under `porta:auth_ticket:{key}`. Because the key is part of the purpose, a ticket only decrypts under the key it was written for: a blob copied to another key in the cache is rejected.
+- The session id that back-channel logout and the session admin API address a session by - the IdP-issued `sid` claim when present, otherwise a generated id - is a separate value. `porta:session_ticket:{sessionId}` points from it to the ticket key. The IdP hands out the same `sid` for every sign-in within one SSO session, so a cookie that carried it would become valid again with the next sign-in after a logout. A new sign-in ends an earlier one of the same session, so that its cookie does not stay valid for as long as the session is signed in to again. Ending the session by its id removes the ticket the pointer names.
 - The cache entry expires when the cookie ticket expires: its absolute expiration is the ticket's stamped `ExpiresUtc` (driven by `Cookie.ExpireTimeSpanMinutes`, re-stamped on each sliding renewal when `SlidingExpiration` is enabled). `SessionTimeoutInMin` does **not** control the ticket TTL - see [Session timeouts](configuration.md#session-timeouts---sessiontimeoutinmin-vs-cookieexpiretimespanminutes).
 
 **Cache eviction effectively logs the user out** (the cookie's ticket id no longer resolves). Acceptable for a session store. If you need stronger guarantees, use Redis with persistence and capacity headroom.
@@ -362,11 +410,11 @@ By default, ASP.NET Core's cookie auth handler stores tokens in the cookie itsel
 `TerminateSessionAsync(sessionId, revokeTokens: true)` from the admin API (with `?revokeTokens=true`) revokes the refresh token at the IdP via RFC 7009 (cascades to access tokens for spec-compliant IdPs). Back-channel logout terminates the local session with `revokeTokens: false` - the IdP just told us the user signed out, so calling back to revoke would be redundant.
 
 Revocation requires:
-- A refresh token was stored on the session metadata at sign-in time. `OnTokenValidated` calls `ISessionManagementService.RegisterSessionAsync(..., encryptedRefreshToken: ...)`. The token is encrypted via `IDataProtector` with purpose `"Porta.SessionTokenRevocation.v1"`.
+- A refresh token was stored on the session metadata at sign-in time. `OnTicketReceived` calls `ISessionManagementService.RegisterSessionAsync(..., encryptedRefreshToken: ...)`. The token is encrypted via `IDataProtector` with purpose `"Porta.SessionTokenRevocation.v1"`.
 - `ITokenRevocationService` is registered (`AddPortaAuthentication` does this).
 - `IDataProtectionProvider` is registered (`AddPortaAuthentication` does this).
 
-If any of these are missing, termination still succeeds locally (cookie + ticket store) but logs that IdP-side revocation was skipped:
+If any of these are missing, or the IdP refuses the revocation, termination still succeeds locally (cookie + ticket store). The result says what became of the token - `SessionTerminationResult.TokenRevocation` is `Revoked`, `Failed`, `NothingToRevoke` (no session, or one without a refresh token) or `NotRequested` - and the admin API reports the same (see the responses below). A log entry names the cause:
 - `Porta/13813`: `ITokenRevocationService is not registered`
 - `Porta/13814`: `IDataProtectionProvider is not registered`
 - `Porta/13815`: `no encrypted refresh token on metadata`
@@ -397,7 +445,7 @@ app.UseSessionAdmin("/bff/admin/sessions", options =>
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `RequirePolicy` | - | **Required.** Name of an `AddAuthorization` policy. Startup fails if missing or if the policy is not registered. |
+| `RequirePolicy` | - | **Required.** Name of an `AddAuthorization` policy. Startup fails if missing or if the policy is not registered. An unauthenticated caller is answered with 401 even where the policy does not require an authenticated user. |
 | `RequireAntiforgery` | `true` | State-changing requests (`DELETE`) require a valid ASP.NET antiforgery token when the authenticated caller is identified via a cookie scheme. Token-auth callers (bearer / reference tokens / API keys) are exempt because their credentials are not auto-attached cross-origin. Disable only when admin clients are non-browser (CLI, server-to-server). |
 
 ### REST Endpoints
@@ -422,7 +470,7 @@ await fetch('/bff/admin/sessions/abc123', {
 });
 ```
 
-CSRF failures are counted under the `bff.csrf.validation_failures` metric (see [telemetry.md](telemetry.md)).
+CSRF failures are counted under the `porta.csrf.validation_failures` metric (see [telemetry.md](telemetry.md)).
 
 ### Optional Query Parameters
 
@@ -453,13 +501,19 @@ CSRF failures are counted under the `bff.csrf.validation_failures` metric (see [
 
 **Terminate session:**
 ```json
-{ "success": true, "sessionId": "abc123", "tokensRevoked": true }
+{ "success": true, "sessionId": "abc123", "tokensRevoked": true, "tokenRevocation": "revoked" }
 ```
+
+`tokensRevoked` and `tokenRevocation` (`revoked`, `failed`, `nothing_to_revoke`, `not_requested`) state what happened, not what was asked for. With `failed`, the session is gone but its refresh token is still valid at the IdP - revoke it there.
 
 **Terminate by email:**
 ```json
-{ "success": true, "email": "user@example.com", "terminatedCount": 2, "tokensRevoked": true }
+{ "success": true, "email": "user@example.com", "terminatedCount": 2, "tokensRevoked": true, "tokenRevocationFailures": 0 }
 ```
+
+`tokenRevocationFailures` counts the terminated sessions whose refresh token was not revoked; `tokensRevoked` is `true` only when at least one refresh token was revoked and that count is zero - sessions that had no refresh token do not make it `true`.
+
+When the session store cannot be read, the listing and the terminations answer `503` with an `error` field instead of reporting no sessions. Retry.
 
 ### Security Considerations
 

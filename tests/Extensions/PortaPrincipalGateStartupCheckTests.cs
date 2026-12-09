@@ -4,8 +4,10 @@ using b17s.Porta.Extensions;
 using b17s.Porta.Transformers;
 
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -19,36 +21,36 @@ namespace b17s.Porta.Tests.Extensions;
 /// </summary>
 public sealed class PortaPrincipalGateStartupCheckTests
 {
-    private const int NoSchemeEventId = 14700;
+    private const int NoSchemeEventId = 14707;
 
     [Fact]
-    public async Task Warns_WhenEndpointRequiresPrincipal_ButNoSchemeRegistered()
+    public void Warns_WhenEndpointRequiresPrincipal_ButNoSchemeRegistered()
     {
         var logger = new CapturingLogger<PortaPrincipalGateStartupCheck>();
         var sut = new PortaPrincipalGateStartupCheck(
             logger,
             BuildServices(requiresPrincipal: true, withScheme: false));
 
-        await sut.StartAsync(TestContext.Current.CancellationToken);
+        sut.Verify();
 
         Assert.Contains(logger.Entries, e => e.Level == LogLevel.Critical && e.Id.Id == NoSchemeEventId);
     }
 
     [Fact]
-    public async Task Silent_WhenEndpointRequiresPrincipal_AndSchemeRegistered()
+    public void Silent_WhenEndpointRequiresPrincipal_AndSchemeRegistered()
     {
         var logger = new CapturingLogger<PortaPrincipalGateStartupCheck>();
         var sut = new PortaPrincipalGateStartupCheck(
             logger,
             BuildServices(requiresPrincipal: true, withScheme: true));
 
-        await sut.StartAsync(TestContext.Current.CancellationToken);
+        sut.Verify();
 
         Assert.DoesNotContain(logger.Entries, e => e.Id.Id == NoSchemeEventId);
     }
 
     [Fact]
-    public async Task Silent_WhenOnlyAnonymousEndpoints_AndNoScheme()
+    public void Silent_WhenOnlyAnonymousEndpoints_AndNoScheme()
     {
         // Precision: an AllowAnonymous Porta endpoint stamps "does not require a principal", so the
         // legitimate "AddPortaCore + AllowAnonymous, no scheme" shape must not be flagged.
@@ -57,9 +59,28 @@ public sealed class PortaPrincipalGateStartupCheckTests
             logger,
             BuildServices(requiresPrincipal: false, withScheme: false));
 
-        await sut.StartAsync(TestContext.Current.CancellationToken);
+        sut.Verify();
 
         Assert.DoesNotContain(logger.Entries, e => e.Id.Id == NoSchemeEventId);
+    }
+
+    // The tests above hand the check its endpoints. This one runs a real host: the mapped
+    // endpoints only reach routing when the pipeline is built.
+    [Fact]
+    public async Task RealHost_Warns_WhenMappedEndpointRequiresPrincipal_ButNoSchemeRegistered()
+    {
+        var logger = new CapturingLogger<PortaPrincipalGateStartupCheck>();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddPortaCore();
+        builder.Services.AddSingleton<ILogger<PortaPrincipalGateStartupCheck>>(logger);
+        await using var app = builder.Build();
+        app.MapGet("/api/data", () => "data").WithMetadata(new PortaPrincipalRequirementMetadata(true));
+
+        await app.StartAsync(TestContext.Current.CancellationToken);
+        await app.StopAsync(TestContext.Current.CancellationToken);
+
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Critical && e.Id.Id == NoSchemeEventId);
     }
 
     private static IServiceProvider BuildServices(bool requiresPrincipal, bool withScheme)

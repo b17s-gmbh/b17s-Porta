@@ -1,5 +1,9 @@
 using b17s.Porta.Configuration;
+using b17s.Porta.Extensions;
 
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Http.Resilience;
 using Microsoft.Extensions.Options;
 
 namespace b17s.Porta.Tests.Configuration;
@@ -22,8 +26,8 @@ public class SessionAuthenticationConfigurationValidatorTests
         SessionTimeoutInMin = 60,
         Cookie = new CookieSecurityConfiguration
         {
-            SameSite = "Strict",
-            SecurePolicy = "Always",
+            SameSite = SameSiteMode.Strict,
+            SecurePolicy = CookieSecurePolicy.Always,
             ExpireTimeSpanMinutes = 60,
         },
     };
@@ -40,12 +44,12 @@ public class SessionAuthenticationConfigurationValidatorTests
     }
 
     [Theory]
-    [InlineData("None")]
-    [InlineData("SameAsRequest")]
-    public void SameSiteNone_WithoutSecureAlways_Fails(string securePolicy)
+    [InlineData(CookieSecurePolicy.None)]
+    [InlineData(CookieSecurePolicy.SameAsRequest)]
+    public void SameSiteNone_WithoutSecureAlways_Fails(CookieSecurePolicy securePolicy)
     {
         var options = ValidBaseline();
-        options.Cookie.SameSite = "None";
+        options.Cookie.SameSite = SameSiteMode.None;
         options.Cookie.SecurePolicy = securePolicy;
 
         var result = Validate(options);
@@ -61,8 +65,8 @@ public class SessionAuthenticationConfigurationValidatorTests
     public void SameSiteNone_WithSecureAlways_IsValid()
     {
         var options = ValidBaseline();
-        options.Cookie.SameSite = "None";
-        options.Cookie.SecurePolicy = "Always";
+        options.Cookie.SameSite = SameSiteMode.None;
+        options.Cookie.SecurePolicy = CookieSecurePolicy.Always;
 
         var result = Validate(options);
 
@@ -70,11 +74,11 @@ public class SessionAuthenticationConfigurationValidatorTests
     }
 
     [Theory]
-    [InlineData("Lax", "None")]
-    [InlineData("Lax", "SameAsRequest")]
-    [InlineData("Strict", "None")]
-    [InlineData("Strict", "SameAsRequest")]
-    public void NonNoneSameSite_DoesNotTriggerSecureAlwaysRule(string sameSite, string securePolicy)
+    [InlineData(SameSiteMode.Lax, CookieSecurePolicy.None)]
+    [InlineData(SameSiteMode.Lax, CookieSecurePolicy.SameAsRequest)]
+    [InlineData(SameSiteMode.Strict, CookieSecurePolicy.None)]
+    [InlineData(SameSiteMode.Strict, CookieSecurePolicy.SameAsRequest)]
+    public void NonNoneSameSite_DoesNotTriggerSecureAlwaysRule(SameSiteMode sameSite, CookieSecurePolicy securePolicy)
     {
         // Lax/Strict cookies are not subject to the SameSite=None+Secure browser rule,
         // so the cross-field validator must not flag them. Operators can still choose
@@ -94,13 +98,13 @@ public class SessionAuthenticationConfigurationValidatorTests
         // The cross-field check must only fire when both individual values are
         // well-formed; otherwise the user sees two errors for one mistake.
         var options = ValidBaseline();
-        options.Cookie.SameSite = "bogus";
-        options.Cookie.SecurePolicy = "None";
+        options.Cookie.SameSite = (SameSiteMode)99;
+        options.Cookie.SecurePolicy = CookieSecurePolicy.None;
 
         var result = Validate(options);
 
         Assert.False(result.Succeeded);
-        Assert.Contains(result.Failures!, f => f.Contains("SameSite 'bogus'", StringComparison.Ordinal));
+        Assert.Contains(result.Failures!, f => f.Contains("SameSite '99'", StringComparison.Ordinal));
         Assert.DoesNotContain(
             result.Failures!,
             f => f.Contains("SameSite='None' requires", StringComparison.Ordinal));
@@ -210,16 +214,21 @@ public class SessionAuthenticationConfigurationValidatorTests
     }
 
     [Fact]
-    public void HttpAuthority_IsAccepted()
+    public void HttpAuthority_IsAccepted_OnlyWhenHttpsMetadataIsNotRequired()
     {
-        // Plain http is parseable and allowed here; requiring HTTPS is governed
-        // separately by RequireHttpsMetadata, not by this validator.
+        // An http authority with RequireHttpsMetadata=true (the default) passes parsing but is
+        // refused by the OIDC handler when its options are first built - at the first request.
+        // The validator reports the contradiction at startup instead.
         var options = ValidBaseline();
         options.Authority = "http://localhost:8080/realms/dev";
 
-        var result = Validate(options);
+        var required = Validate(options);
+        Assert.False(required.Succeeded);
+        Assert.Contains(required.Failures!, f => f.Contains("RequireHttpsMetadata", StringComparison.Ordinal));
 
-        Assert.True(result.Succeeded, string.Join("; ", result.Failures ?? []));
+        options.RequireHttpsMetadata = false;
+        var relaxed = Validate(options);
+        Assert.True(relaxed.Succeeded, string.Join("; ", relaxed.Failures ?? []));
     }
 
     [Theory]
@@ -307,14 +316,14 @@ public class SessionAuthenticationConfigurationValidatorTests
     public void InvalidSecurePolicyValue_Fails()
     {
         var options = ValidBaseline();
-        options.Cookie.SecurePolicy = "bogus";
+        options.Cookie.SecurePolicy = (CookieSecurePolicy)99;
 
         var result = Validate(options);
 
         Assert.False(result.Succeeded);
         Assert.Contains(
             result.Failures!,
-            f => f.Contains("SecurePolicy 'bogus'", StringComparison.Ordinal));
+            f => f.Contains("SecurePolicy '99'", StringComparison.Ordinal));
     }
 
     [Theory]
@@ -339,6 +348,7 @@ public class SessionAuthenticationConfigurationValidatorTests
     public void NonPositiveRequestTimeout_Fails(double seconds)
     {
         var options = ValidBaseline();
+        options.Resilience.EnableCircuitBreaker = false;
         options.Resilience.RequestTimeoutSeconds = seconds;
 
         var result = Validate(options);
@@ -347,6 +357,34 @@ public class SessionAuthenticationConfigurationValidatorTests
         Assert.Contains(
             result.Failures!,
             f => f.Contains("Resilience.RequestTimeoutSeconds must be > 0", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("profile email")]
+    [InlineData("openidprofile")]
+    public void ScopeWithoutOpenId_Fails(string scope)
+    {
+        var options = ValidBaseline();
+        options.Scope = scope;
+
+        var result = Validate(options);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains(result.Failures!, f => f.Contains("SessionAuthentication.Scope must contain 'openid'", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("openid")]
+    [InlineData("profile  openid email")]
+    [InlineData(null)]
+    public void ScopeWithOpenId_OrUnset_IsValid(string? scope)
+    {
+        var options = ValidBaseline();
+        options.Scope = scope!;
+
+        Assert.True(Validate(options).Succeeded);
     }
 
     [Fact]
@@ -363,30 +401,59 @@ public class SessionAuthenticationConfigurationValidatorTests
         Assert.Contains(result.Failures!, f => f.Contains("ClientSecret is required", StringComparison.Ordinal));
     }
 
-    [Fact]
-    public void OidcAuthOptionsValidator_AppliesSameRule()
+    [Theory]
+    [InlineData("login-failed")]
+    [InlineData("//evil.example/login-failed")]
+    [InlineData("https://evil.example/login-failed")]
+    public void SignInFailureErrorPath_NotALocalPath_Fails(string errorPath)
     {
-        // OidcAuthOptionsValidator delegates to the base validator; this guards
-        // against accidental divergence between the two registered validators.
-        var options = new OidcAuthOptions
-        {
-            Authority = "https://idp.example.com",
-            ClientId = "bff",
-            ClientSecret = "shh",
-            SessionTimeoutInMin = 60,
-            Cookie = new CookieSecurityConfiguration
-            {
-                SameSite = "None",
-                SecurePolicy = "SameAsRequest",
-                ExpireTimeSpanMinutes = 60,
-            },
-        };
+        var options = ValidBaseline();
+        options.SignInFailure.ErrorPath = errorPath;
 
-        var result = new OidcAuthOptionsValidator().Validate(name: null, options);
+        var result = Validate(options);
 
         Assert.False(result.Succeeded);
-        Assert.Contains(
-            result.Failures!,
-            f => f.Contains("SameSite='None'", StringComparison.Ordinal));
+        Assert.Contains(result.Failures!, f => f.Contains("SignInFailure.ErrorPath", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("/anmeldung-fehlgeschlagen/über")]
+    [InlineData("/login failed")]
+    public void SignInFailureErrorPath_NotPrintableAscii_Fails(string errorPath)
+    {
+        // Written to a Location header as-is; the server rejects anything else there.
+        var options = ValidBaseline();
+        options.SignInFailure.ErrorPath = errorPath;
+
+        var result = Validate(options);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains(result.Failures!, f => f.Contains("printable ASCII", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ResilienceTimeoutBeyondHalfTheBreakerSamplingWindow_FailsAtStartup()
+    {
+        // The resilience pipeline rejects this itself, but only when the token client is first
+        // built - on the first token call.
+        var options = ValidBaseline();
+        options.Resilience.RequestTimeoutSeconds = 20;
+
+        var result = Validate(options);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains(result.Failures!, f => f.Contains("CircuitBreakerSamplingDurationSeconds", StringComparison.Ordinal));
+
+        options.Resilience.EnableCircuitBreaker = false;
+        Assert.True(Validate(options).Succeeded);
+    }
+
+    [Fact]
+    public void SignInFailureErrorPath_LocalPath_IsValid()
+    {
+        var options = ValidBaseline();
+        options.SignInFailure.ErrorPath = "/login-failed";
+
+        Assert.True(Validate(options).Succeeded);
     }
 }

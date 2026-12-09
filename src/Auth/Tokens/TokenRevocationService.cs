@@ -41,23 +41,19 @@ internal sealed class TokenRevocationService(
         try
         {
             var httpClient = httpClientFactory.CreateClient(PortaHttpClients.Token);
-            var request = new HttpRequestMessage(HttpMethod.Post, options.RevocationEndpoint);
 
-            var payload = new Dictionary<string, string> { { "token", token } };
-            if (!string.IsNullOrEmpty(tokenTypeHint))
-                payload.Add("token_type_hint", tokenTypeHint);
-
-            // Add client authentication (Basic auth preferred for confidential clients).
-            // RFC 6749 §2.3.1: percent-encode client_id/client_secret before forming the
-            // userid:password pair. RFC 7617: encode the pair as UTF-8 before base64.
-            var encodedId = Uri.EscapeDataString(options.ClientId);
-            var encodedSecret = Uri.EscapeDataString(options.ClientSecret);
-            var credentials = Convert.ToBase64String(
-                Encoding.UTF8.GetBytes($"{encodedId}:{encodedSecret}"));
-            request.Headers.Authorization = new AuthenticationHeaderValue("Basic", credentials);
-
-            request.Content = new FormUrlEncodedContent(payload);
-            var response = await httpClient.SendAsync(request, cancellationToken);
+            // The client authenticates here the way it does on every other call Porta makes to the
+            // IdP - the code exchange and the refresh grant send client_id/client_secret in the
+            // form (client_secret_post). IdPs that enforce the method registered for the client
+            // answer anything else with invalid_client, and a revocation sent with Basic auth
+            // then silently failed on every logout. Basic is still tried once when the IdP rejects
+            // the client authentication, for one whose revocation endpoint accepts only that.
+            var response = await SendRevocationAsync(httpClient, options, token, tokenTypeHint, useBasicAuth: false, cancellationToken);
+            if (await ClientAuthenticationRejectedAsync(response, cancellationToken))
+            {
+                response.Dispose();
+                response = await SendRevocationAsync(httpClient, options, token, tokenTypeHint, useBasicAuth: true, cancellationToken);
+            }
 
             if (response.IsSuccessStatusCode)
                 return true;
@@ -71,6 +67,82 @@ internal sealed class TokenRevocationService(
             logger.RevocationError(ex);
             return false;
         }
+    }
+
+    /// <summary>
+    /// Whether the IdP refused the way the client authenticated. RFC 6749 §5.2 answers
+    /// <c>invalid_client</c> with 401 when the credentials came in the Authorization header and
+    /// allows 400 when they came in the body - which is how the first attempt sends them.
+    /// Only the non-secret <c>error</c> field is read.
+    /// </summary>
+    private static async Task<bool> ClientAuthenticationRejectedAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+        {
+            return true;
+        }
+
+        if (response.StatusCode != System.Net.HttpStatusCode.BadRequest)
+        {
+            return false;
+        }
+
+        try
+        {
+            // LoadIntoBufferAsync so the body can be read again for the failure log.
+            await response.Content.LoadIntoBufferAsync(cancellationToken);
+            var body = await response.Content.ReadAsStringAsync(cancellationToken);
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                return false;
+            }
+
+            using var document = System.Text.Json.JsonDocument.Parse(body);
+            return document.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object
+                && document.RootElement.TryGetProperty("error", out var error)
+                && error.ValueKind == System.Text.Json.JsonValueKind.String
+                && string.Equals(error.GetString(), "invalid_client", StringComparison.Ordinal);
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static Task<HttpResponseMessage> SendRevocationAsync(
+        HttpClient httpClient,
+        TokenRevocationOptions options,
+        string token,
+        string? tokenTypeHint,
+        bool useBasicAuth,
+        CancellationToken cancellationToken)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, options.RevocationEndpoint);
+
+        var payload = new Dictionary<string, string> { { "token", token } };
+        if (!string.IsNullOrEmpty(tokenTypeHint))
+        {
+            payload.Add("token_type_hint", tokenTypeHint);
+        }
+
+        if (useBasicAuth)
+        {
+            // RFC 6749 §2.3.1: percent-encode client_id/client_secret before forming the
+            // userid:password pair. RFC 7617: encode the pair as UTF-8 before base64.
+            var encodedId = Uri.EscapeDataString(options.ClientId);
+            var encodedSecret = Uri.EscapeDataString(options.ClientSecret);
+            var credentials = Convert.ToBase64String(
+                Encoding.UTF8.GetBytes($"{encodedId}:{encodedSecret}"));
+            request.Headers.Authorization = new AuthenticationHeaderValue("Basic", credentials);
+        }
+        else
+        {
+            payload.Add("client_id", options.ClientId);
+            payload.Add("client_secret", options.ClientSecret);
+        }
+
+        request.Content = new FormUrlEncodedContent(payload);
+        return httpClient.SendAsync(request, cancellationToken);
     }
 
     /// <summary>

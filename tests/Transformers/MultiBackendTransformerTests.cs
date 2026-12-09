@@ -207,6 +207,62 @@ public sealed class MultiBackendTransformerTests
     }
 
     [Fact]
+    public async Task CallBackendsInParallelAsync_FailureCancelsSiblingsImmediately_AndSurfacesTheCause()
+    {
+        // The sibling never finishes on its own. If cancellation only happened once every call
+        // had completed (Task.WhenAll), this would hang. The failing call is listed second, so
+        // the first task to fail by position is the cancelled sibling - the caller must still
+        // get the failure that caused the cancellation, not the OperationCanceledException.
+        var context = TestFixtures.CreateTransformerContext(
+            cancellationToken: TestContext.Current.CancellationToken);
+        var sut = new ExposedMultiBackend();
+
+        var call = sut.CallBackendsInParallelForTest<int>(
+            new Func<CancellationToken, Task<int>>[]
+            {
+                async ct =>
+                {
+                    await Task.Delay(Timeout.Infinite, ct);
+                    return 1;
+                },
+                async ct =>
+                {
+                    await Task.Yield();
+                    throw new InvalidOperationException("boom");
+                },
+            },
+            context);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Equal("boom", ex.Message);
+    }
+
+    [Fact]
+    public async Task CallBackendsInParallelAsync_SynchronousThrow_StillCancelsStartedSiblings()
+    {
+        var context = TestFixtures.CreateTransformerContext(
+            cancellationToken: TestContext.Current.CancellationToken);
+        var sut = new ExposedMultiBackend();
+
+        var call = sut.CallBackendsInParallelForTest<int>(
+            new Func<CancellationToken, Task<int>>[]
+            {
+                async ct =>
+                {
+                    await Task.Delay(Timeout.Infinite, ct);
+                    return 1;
+                },
+                _ => throw new InvalidOperationException("sync boom"),
+            },
+            context);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Equal("sync boom", ex.Message);
+    }
+
+    [Fact]
     public async Task CallBackendsInParallelAsync_HonoursOuterCancellationToken()
     {
         // The linked CTS combines context.CancellationToken with the failure-cancel,

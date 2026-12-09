@@ -78,9 +78,54 @@ public class AddPortaAuthenticationTests
         Assert.Contains("email", oidcOptions.Scope);
     }
 
-    private static IServiceCollection BuildServices()
+    [Theory]
+    [InlineData("SameSite", "Lax", null)]
+    [InlineData("SameSite", "Laxx", "SameSite")]
+    [InlineData("SecurePolicy", "Allways", "SecurePolicy")]
+    public void AddPortaAuthentication_CookieEnums_BindByName_AndRejectUnknownNames(
+        string key, string value, string? expectedInError)
     {
-        var dict = new Dictionary<string, string?>
+        var services = BuildServices(new() { [$"SessionAuthentication:Cookie:{key}"] = value });
+        var sp = services.BuildServiceProvider();
+        var options = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<b17s.Porta.Configuration.SessionAuthenticationConfiguration>>();
+
+        if (expectedInError is null)
+        {
+            Assert.Equal(Microsoft.AspNetCore.Http.SameSiteMode.Lax, options.Value.Cookie.SameSite);
+            return;
+        }
+
+        // A typo must not fall back to the default policy.
+        var ex = Assert.Throws<InvalidOperationException>(() => options.Value);
+        Assert.Contains(expectedInError, ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SessionKeysPrefix_NamespacesTheTicketStore()
+    {
+        // The documented way to let two BFFs share a cache. It used to cover the ASP.NET session
+        // keys only; tickets, session records and indexes stayed under the fixed "porta:" keys.
+        var services = BuildServices(new() { ["SessionAuthentication:SessionKeys:Prefix"] = "shop" });
+        var options = services.BuildServiceProvider()
+            .GetRequiredService<Microsoft.Extensions.Options.IOptions<TicketStoreOptions>>().Value;
+
+        Assert.Equal("shop", options.KeyNamespace);
+        Assert.Equal("shop:auth_ticket:", options.CacheKeyPrefix);
+    }
+
+    [Fact]
+    public void DefaultPrefix_KeepsTheExistingCacheKeys()
+    {
+        var options = BuildServices().BuildServiceProvider()
+            .GetRequiredService<Microsoft.Extensions.Options.IOptions<TicketStoreOptions>>().Value;
+
+        Assert.Equal("porta", options.KeyNamespace);
+        Assert.Equal("porta:auth_ticket:", options.CacheKeyPrefix);
+    }
+
+    private static IServiceCollection BuildServices(Dictionary<string, string?>? overrides = null)
+    {
+        var dict = new Dictionary<string, string?>(overrides ?? [])
         {
             ["SessionAuthentication:Authority"] = "https://idp.example.com",
             ["SessionAuthentication:ClientId"] = "test-client",

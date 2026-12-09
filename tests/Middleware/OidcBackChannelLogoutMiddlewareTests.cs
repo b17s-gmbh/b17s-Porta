@@ -35,6 +35,7 @@ public sealed class OidcBackChannelLogoutMiddlewareTests : IDisposable
     private readonly StubDiscoveryService _discovery;
     private readonly RecordingSessionManagement _sessions;
     private readonly MemoryDistributedCache _replayCache;
+    private readonly CancellationTokenSource _requestAborted = new();
 
     public OidcBackChannelLogoutMiddlewareTests()
     {
@@ -45,7 +46,11 @@ public sealed class OidcBackChannelLogoutMiddlewareTests : IDisposable
         _replayCache = new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions()));
     }
 
-    public void Dispose() => _rsa.Dispose();
+    public void Dispose()
+    {
+        _rsa.Dispose();
+        _requestAborted.Dispose();
+    }
 
     [Fact]
     public async Task ReplayedJti_IsRejected()
@@ -62,6 +67,60 @@ public sealed class OidcBackChannelLogoutMiddlewareTests : IDisposable
         Assert.Equal(StatusCodes.Status400BadRequest, second.Response.StatusCode);
         // Crucially, the session-termination side-effect MUST NOT happen on a replay.
         Assert.Equal(1, _sessions.TerminateBySubjectCallCount);
+    }
+
+    [Fact]
+    public async Task TokenWithSidAndSub_EndsThatSessionOnly_ByDefault()
+    {
+        var token = IssueLogoutToken(sub: "user-1", jti: "jti-sid-sub-default", extraClaims: [new Claim("sid", "idp-session-1")]);
+
+        var response = await InvokeAsync(token);
+
+        Assert.Equal(StatusCodes.Status200OK, response.Response.StatusCode);
+        Assert.Equal(1, _sessions.TerminateBySessionIdCallCount);
+        Assert.Equal(0, _sessions.TerminateBySubjectCallCount);
+    }
+
+    [Fact]
+    public async Task TokenWithSidAndSub_EndsEverySessionOfTheSubject_WhenOptedIn()
+    {
+        // For an IdP that puts sid in logout tokens but not in id_tokens: the sessions are
+        // registered under ids Porta minted, and ending the sid alone finds nothing.
+        var token = IssueLogoutToken(sub: "user-1", jti: "jti-sid-sub", extraClaims: [new Claim("sid", "idp-session-1")]);
+
+        var response = await InvokeAsync(token, new OidcBackChannelLogoutOptions { TerminateAllSessionsOfSubject = true });
+
+        Assert.Equal(StatusCodes.Status200OK, response.Response.StatusCode);
+        Assert.Equal(1, _sessions.TerminateBySessionIdCallCount);
+        Assert.Equal(1, _sessions.TerminateBySubjectCallCount);
+        Assert.Equal("backchannel", _sessions.LastReason);
+    }
+
+    [Fact]
+    public async Task TokenWithSidAndSub_WhoseSubjectSessionsCannotBeEnded_Is503_AndCanBeDeliveredAgain()
+    {
+        var options = new OidcBackChannelLogoutOptions { TerminateAllSessionsOfSubject = true };
+        var token = IssueLogoutToken(sub: "user-1", jti: "jti-retry", extraClaims: [new Claim("sid", "idp-session-1")]);
+        _sessions.OnTerminate = () => throw new SessionTerminationFailedException(1);
+
+        var failed = await InvokeAsync(token, options);
+        _sessions.OnTerminate = null;
+        var retried = await InvokeAsync(token, options);
+
+        Assert.Equal(StatusCodes.Status503ServiceUnavailable, failed.Response.StatusCode);
+        Assert.Equal(StatusCodes.Status200OK, retried.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task TokenWithSidOnly_EndsThatSessionOnly()
+    {
+        var token = IssueLogoutToken(sub: null, jti: "jti-sid", extraClaims: [new Claim("sid", "idp-session-1")]);
+
+        var response = await InvokeAsync(token, new OidcBackChannelLogoutOptions { TerminateAllSessionsOfSubject = true });
+
+        Assert.Equal(StatusCodes.Status200OK, response.Response.StatusCode);
+        Assert.Equal(1, _sessions.TerminateBySessionIdCallCount);
+        Assert.Equal(0, _sessions.TerminateBySubjectCallCount);
     }
 
     [Fact]
@@ -94,6 +153,56 @@ public sealed class OidcBackChannelLogoutMiddlewareTests : IDisposable
     }
 
     [Fact]
+    public async Task TokenWithoutIssuedAt_IsRejected()
+    {
+        // OIDC back-channel logout §2.4: iat is REQUIRED.
+        var token = IssueLogoutToken(sub: "user-1", jti: Guid.NewGuid().ToString("N"), omitIssuedAt: true);
+
+        var response = await InvokeAsync(token);
+
+        Assert.Equal(StatusCodes.Status400BadRequest, response.Response.StatusCode);
+        Assert.Equal(0, _sessions.TerminateBySubjectCallCount);
+    }
+
+    [Fact]
+    public async Task TokenIssuedInTheFuture_IsRejected()
+    {
+        var token = IssueLogoutToken(
+            sub: "user-1", jti: Guid.NewGuid().ToString("N"), issuedAt: DateTimeOffset.UtcNow.AddHours(1));
+
+        var response = await InvokeAsync(token);
+
+        Assert.Equal(StatusCodes.Status400BadRequest, response.Response.StatusCode);
+        Assert.Equal(0, _sessions.TerminateBySubjectCallCount);
+    }
+
+    [Fact]
+    public async Task TokenIssuedWithinTheClockSkew_IsAccepted()
+    {
+        var token = IssueLogoutToken(
+            sub: "user-1", jti: Guid.NewGuid().ToString("N"), issuedAt: DateTimeOffset.UtcNow.AddSeconds(20));
+
+        var response = await InvokeAsync(token);
+
+        Assert.Equal(StatusCodes.Status200OK, response.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task JtiIsRecorded_WhenTheIdpHangsUpDuringTheLogout()
+    {
+        // The sessions are terminated regardless of the connection. Without the jti on record
+        // the same token would be accepted again until it expires.
+        var jti = Guid.NewGuid().ToString("N");
+        var token = IssueLogoutToken(sub: "user-1", jti: jti);
+        _sessions.OnTerminate = _requestAborted.Cancel;
+
+        await InvokeAsync(token);
+
+        Assert.Equal(1, _sessions.TerminateBySubjectCallCount);
+        Assert.NotNull(await _replayCache.GetAsync("porta:bcl:jti:" + jti, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
     public async Task TokenMissingJti_IsRejected()
     {
         // Without a jti there's no way to enforce replay protection - the middleware
@@ -109,7 +218,7 @@ public sealed class OidcBackChannelLogoutMiddlewareTests : IDisposable
     [Fact]
     public async Task TokenWithWrongTyp_IsRejected()
     {
-        // OIDC back-channel logout §2.4: JWT header `typ` MUST be `logout+jwt`.
+        // OIDC back-channel logout §2.4 recommends `typ: logout+jwt`; Porta requires it by default.
         // A signed id_token from the same IdP would carry `typ: JWT` and otherwise
         // pass signature/issuer/aud checks - the typ check is the primary defense.
         var token = IssueLogoutToken(sub: "user-1", jti: Guid.NewGuid().ToString("N"), typ: "JWT");
@@ -118,6 +227,21 @@ public sealed class OidcBackChannelLogoutMiddlewareTests : IDisposable
 
         Assert.Equal(StatusCodes.Status400BadRequest, response.Response.StatusCode);
         Assert.Equal(0, _sessions.TerminateBySubjectCallCount);
+    }
+
+    [Theory]
+    [InlineData("Logout+JWT")]
+    [InlineData("application/logout+jwt")]
+    public async Task TokenTyp_IsAMediaType_CaseAndPrefixDoNotMatter(string typ)
+    {
+        // RFC 7515 §4.1.9: compared case-insensitively, `application/` may be written out.
+        var token = IssueLogoutToken(sub: "user-1", jti: Guid.NewGuid().ToString("N"), typ: typ);
+
+        var response = await InvokeAsync(token);
+
+        Assert.Equal(StatusCodes.Status200OK, response.Response.StatusCode);
+        Assert.Equal(1, _sessions.TerminateBySubjectCallCount);
+        Assert.Equal("no-store", response.Response.Headers.CacheControl.ToString());
     }
 
     [Fact]
@@ -230,7 +354,7 @@ public sealed class OidcBackChannelLogoutMiddlewareTests : IDisposable
                 Options.Create(new SessionAuthenticationConfiguration { Authority = Authority, ClientId = ClientId }))
             .BuildServiceProvider();
 
-        var context = new DefaultHttpContext { RequestServices = services };
+        var context = new DefaultHttpContext { RequestServices = services, RequestAborted = _requestAborted.Token };
         context.Request.Method = "POST";
         context.Request.Path = "/bff/backchannel-logout";
         context.Request.ContentType = contentType;
@@ -251,7 +375,8 @@ public sealed class OidcBackChannelLogoutMiddlewareTests : IDisposable
         return context;
     }
 
-    private string IssueLogoutToken(string? sub, string? jti, IEnumerable<Claim>? extraClaims = null, string? typ = "logout+jwt")
+    private string IssueLogoutToken(
+        string? sub, string? jti, IEnumerable<Claim>? extraClaims = null, string? typ = "logout+jwt", DateTimeOffset? issuedAt = null, bool omitIssuedAt = false)
     {
         var creds = new SigningCredentials(_signingKey, SecurityAlgorithms.RsaSha256);
 
@@ -265,8 +390,14 @@ public sealed class OidcBackChannelLogoutMiddlewareTests : IDisposable
         var claims = new List<Claim>
         {
             new("events", eventsValue, JsonClaimValueTypes.Json),
-            new("iat", DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture), ClaimValueTypes.Integer64),
         };
+        if (!omitIssuedAt)
+        {
+            claims.Add(new Claim(
+                "iat",
+                (issuedAt ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ClaimValueTypes.Integer64));
+        }
         if (!string.IsNullOrEmpty(sub))
         {
             claims.Add(new Claim("sub", sub));
@@ -321,25 +452,29 @@ public sealed class OidcBackChannelLogoutMiddlewareTests : IDisposable
         public int TerminateBySessionIdCallCount { get; private set; }
         public string? LastReason { get; private set; }
 
-        public Task<int> TerminateSessionsBySubjectAsync(string subject, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
+        /// <summary>Runs while the sessions are being terminated.</summary>
+        public Action? OnTerminate { get; set; }
+
+        public Task<SessionsTerminationResult> TerminateSessionsBySubjectAsync(string subject, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
         {
             TerminateBySubjectCallCount++;
+            OnTerminate?.Invoke();
             LastReason = reason;
-            return Task.FromResult(1);
+            return Task.FromResult(new SessionsTerminationResult(1, 0, 0));
         }
 
-        public Task<bool> TerminateSessionAsync(string sessionId, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
+        public Task<SessionTerminationResult> TerminateSessionAsync(string sessionId, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
         {
             TerminateBySessionIdCallCount++;
             LastReason = reason;
-            return Task.FromResult(true);
+            return Task.FromResult(new SessionTerminationResult(true, SessionTokenRevocation.NotRequested));
         }
 
         public Task RegisterSessionAsync(string sessionId, string userId, string? email = null, string? ipAddress = null, string? userAgent = null, string? encryptedRefreshToken = null) => Task.CompletedTask;
         public Task UpdateRefreshTokenAsync(string sessionId, string? encryptedRefreshToken) => Task.CompletedTask;
         public string? ProtectRefreshToken(string? refreshToken) => refreshToken;
         public Task<IReadOnlyList<SessionInfo>> GetSessionsByEmailAsync(string email, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<SessionInfo>>([]);
-        public Task<int> TerminateSessionsByEmailAsync(string email, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified") => Task.FromResult(0);
+        public Task<SessionsTerminationResult> TerminateSessionsByEmailAsync(string email, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified") => Task.FromResult(new SessionsTerminationResult(0, 0, 0));
         public Task TouchSessionAsync(string sessionId) => Task.CompletedTask;
     }
 }

@@ -2,6 +2,14 @@
 
 The BFF framework automatically generates OpenTelemetry traces and metrics for all transformer executions and backend calls. This is enabled by default and requires no additional code in transformer implementations.
 
+Porta creates the spans and records the metrics; exporting them is up to the application's OpenTelemetry setup, which must subscribe to Porta's activity source and meter (both named `b17s.Porta`). Without that subscription nothing is exported:
+
+```csharp
+builder.Services.AddOpenTelemetry()
+    .WithTracing(tracing => tracing.AddPortaInstrumentation())   // AddSource("b17s.Porta")
+    .WithMetrics(metrics => metrics.AddPortaInstrumentation());  // AddMeter("b17s.Porta")
+```
+
 ## Automatic Instrumentation
 
 When `EnableTelemetry` is true (default), the framework automatically instruments transformer and raw-forward endpoint execution, backend HTTP calls, authentication, token exchange/refresh, session lifecycle, CSRF validation, the session-admin endpoint, and OIDC back-channel logout. Activities are emitted by `PortaActivitySource` (source name `b17s.Porta`) and metrics on the same meter name. Each activity uses a **fixed category name**; the specific transformer/backend is carried on a **tag**, never baked into the activity name (see the note below).
@@ -10,25 +18,25 @@ The whole-pipeline request instrumentation in the last row is **opt-in** - the B
 
 | Component | Activity name | Related metrics |
 |-----------|---------------|-----------------|
-| Transformer execution | `bff.transformation` (with `bff.transformation.strategy` tag set to the transformer class name) | `bff.transformation.duration` |
-| Raw-forward execution | `bff.raw_forward` (with `bff.transformation.strategy` tag set to the transformer class name and `bff.component` = `raw_forward`) | `bff.transformation.duration` (`strategy` = `RawForward:{name}`) |
-| Backend HTTP calls | `bff.backend` (with `bff.backend.service` tag set to the service hostname) | `bff.backend.duration`, `bff.backend.requests`, `bff.backend.errors` |
-| Aggregator child spans | `bff.backend` (one per parallel backend, `bff.component` = `aggregator`, parented to the transformation activity) | `bff.backend.duration`, `bff.backend.requests`, `bff.backend.errors` (from the inner backend call) |
-| Authentication (`IAuthenticationProvider` resolution) | `bff.authentication` (child of the endpoint span) | `bff.auth.duration`, `bff.auth.successes`, `bff.auth.failures` |
-| Token exchange | `bff.token_exchange` | - |
-| Token refresh (cookie-session + API token) | `bff.token_refresh` | `bff.token.refreshes`, `bff.token.refresh_failures` |
-| Session lifecycle | - (recorded inside the OIDC callback / admin / back-channel spans) | `bff.session.created`, `bff.session.invalidated`, `bff.sessions.active` |
-| CSRF validation (logout + session-admin) | - | `bff.csrf.validation_failures` |
-| Session-admin endpoint | `bff.session_admin` | - |
-| OIDC back-channel logout | `bff.backchannel_logout` | - |
-| Refresh-lock cleanup timer | - | `bff.session.lock_cleanup_runs`, `bff.session.stale_locks_cleaned` |
-| Incoming request lifecycle (opt-in, `UsePortaTelemetry()`) | `bff.request` | `bff.request.duration`, `bff.request.size`, `bff.response.size`, `bff.requests.active` |
+| Transformer execution | `porta.transformation` (with `porta.transformation.strategy` tag set to the transformer class name) | `porta.transformation.duration` |
+| Raw-forward execution | `porta.raw_forward` (with `porta.transformation.strategy` tag set to the transformer class name and `porta.component` = `raw_forward`) | `porta.transformation.duration` (`strategy` = `RawForward:{name}`) |
+| Backend HTTP calls | `porta.backend` (with `porta.backend.service` tag set to the service hostname) | `porta.backend.duration`, `porta.backend.requests`, `porta.backend.errors` |
+| Aggregator child spans | `porta.backend` (one per parallel backend, `porta.component` = `aggregator`, parented to the transformation activity) | `porta.backend.duration`, `porta.backend.requests`, `porta.backend.errors` (from the inner backend call) |
+| Authentication (`IAuthenticationProvider` resolution) | `porta.authentication` (child of the endpoint span) | `porta.auth.duration`, `porta.auth.successes`, `porta.auth.failures` |
+| Token exchange | `porta.token_exchange` | - |
+| Token refresh (cookie-session + API token) | `porta.token_refresh` | `porta.token.refreshes`, `porta.token.refresh_failures` |
+| Session lifecycle | - (recorded inside the OIDC callback / admin / back-channel spans) | `porta.session.created`, `porta.session.invalidated` |
+| CSRF validation (logout + session-admin) | - | `porta.csrf.validation_failures` |
+| Session-admin endpoint | `porta.session_admin` | - |
+| OIDC back-channel logout | `porta.backchannel_logout` | - |
+| Refresh-lock cleanup timer | - | `porta.session.lock_cleanup_runs`, `porta.session.stale_locks_cleaned` |
+| Incoming request lifecycle (opt-in, `UsePortaTelemetry()`) | `porta.request` | `porta.request.duration`, `porta.request.size`, `porta.response.size`, `porta.requests.active` |
 
-> Activity names are **fixed category strings** (`bff.transformation`, `bff.raw_forward`, `bff.backend`, …) - the specific transformer or backend is never baked into the activity name. Each span carries a tag (`bff.transformation.strategy`, `bff.backend.service`) that names it. Don't look for composed names like `bff.transformer.{Name}` or `bff.backend.{ServiceName}` - **search by tag, not by activity name.**
+> Activity names are **fixed category strings** (`porta.transformation`, `porta.raw_forward`, `porta.backend`, …) - the specific transformer or backend is never baked into the activity name. Each span carries a tag (`porta.transformation.strategy`, `porta.backend.service`) that names it. Don't look for composed names like `porta.transformer.{Name}` or `porta.backend.{ServiceName}` - **search by tag, not by activity name.**
 
 ### Request-lifecycle instrumentation (`UsePortaTelemetry()`)
 
-The `bff.request` span and the request/response-size, duration, and in-flight-count metrics cover the **entire** request pipeline, not just Porta endpoints. Because Porta has no always-on middleware, this is opt-in: register it as early as possible so it brackets everything.
+The `porta.request` span and the request/response-size, duration, and in-flight-count metrics cover the **entire** request pipeline, not just Porta endpoints. Because Porta has no always-on middleware, this is opt-in: register it as early as possible so it brackets everything.
 
 ```csharp
 var app = builder.Build();
@@ -39,45 +47,50 @@ app.UseRouting();
 
 The matched low-cardinality route **template** (e.g. `/api/users/{id}`) is read back from the resolved endpoint after the inner pipeline runs; requests that match no route are recorded under a single `unmatched` route series. The middleware is a no-op pass-through when `EnableTelemetry` is `false`.
 
-### Session-lifecycle metrics and the active-sessions gauge
+### Session-lifecycle metrics
 
-`bff.session.created` / `bff.session.invalidated` are counters; `bff.sessions.active` is an up/down gauge incremented on create and decremented on each explicit termination. `bff.session.invalidated` carries a `reason` tag (`logout`, `backchannel`, `admin`, …). To keep the gauge balanced, **cookie logout terminates the server-side session** (in addition to clearing the cookie), and a terminate against an already-gone session never double-decrements. Note the gauge is still a *lower bound* on truly-active sessions: a session evicted purely by distributed-cache expiry (never explicitly terminated) is not counted as an invalidation, so the gauge can drift upward over long-lived deployments.
+`porta.session.created` and `porta.session.invalidated` are counters. `porta.session.invalidated` carries a `reason` tag (`logout`, `backchannel`, `admin`, `superseded` for the session of an auth cookie a new sign-in arrived with and for a sign-in replaced by a later one of the same IdP session, …). So that the two stay comparable, **cookie logout terminates the server-side session** (in addition to clearing the cookie), and a terminate against an already-gone session is not counted.
 
-### Reserved spans (declared but not yet emitted)
+There is no active-sessions instrument. A session that simply expires in the distributed cache is never reported as invalidated, each replica would only know its own share, and a restart would reset the value - so a counter kept in the process cannot give that number. For an approximation, compare the rates of the two counters, or count the session records in the cache (`{Prefix}:session_meta:*`).
 
-Two activity names are defined on `PortaActivitySource` but not yet started by any production path - queries against them return no data, and they are reserved for future use: `bff.session` (session-lifecycle metrics are emitted, but without a dedicated span) and `bff.health_check`.
+### Reserved span (declared but not yet emitted)
+
+`porta.session` is defined on `PortaActivitySource` but not yet started by any production path - queries against it return no data, and it is reserved for future use (session-lifecycle metrics are emitted, but without a dedicated span).
+
+`porta.health_check` is emitted once per probe of a Porta health check, with `porta.backend.service` naming the dependency and `porta.health.status` the outcome.
 
 ## Metric reference
 
-All counters and histograms below are emitted under the `b17s.Porta` meter. Source of truth is [`PortaMetrics.cs`](../src/Telemetry/PortaMetrics.cs) - when in doubt, read the meter declarations there. The `bff.request.*`, `bff.response.size`, and `bff.requests.active` instruments require the opt-in [`UsePortaTelemetry()`](#request-lifecycle-instrumentation-useportatelemetry) middleware; everything else is automatic when `EnableTelemetry` is true.
+All counters and histograms below are emitted under the `b17s.Porta` meter. Source of truth is [`PortaMetrics.cs`](../src/Telemetry/PortaMetrics.cs) - when in doubt, read the meter declarations there. The `porta.request.*`, `porta.response.size`, and `porta.requests.active` instruments require the opt-in [`UsePortaTelemetry()`](#request-lifecycle-instrumentation-useportatelemetry) middleware; everything else is automatic when `EnableTelemetry` is true.
 
 ### Counters
 
 | Metric | Tags | Description |
 |--------|------|-------------|
-| `bff.backend.requests` | `service`, `protocol`, `status_code` | Backend HTTP requests. |
-| `bff.backend.errors` | `service`, `protocol`, `status_code` | Backend requests with `status_code >= 400`. |
-| `bff.auth.failures` | `reason`, `provider` (optional) | Authentication failures (`reason` = `unauthenticated`, `provider_threw`). |
-| `bff.auth.successes` | `provider` (optional) | Successful authentications (`provider` = short provider name, e.g. `SessionAuthProvider`). |
-| `bff.auth.challenges` | `outcome` | Default challenge responses (`redirect` or `unauthorized`). |
-| `bff.token.refreshes` | `reason` (optional) | Successful token refreshes at the IdP (cookie-session refresh, plus `reason` = `api_token` for API-token refreshes). |
-| `bff.token.refresh_failures` | `reason` (optional) | Failed token refreshes (`reason` = `invalid_grant`, `transient`, `api_token`). |
-| `bff.csrf.validation_failures` | `reason` | Antiforgery/CSRF validation failures (`reason` = `oidc_logout`, `session_admin`). |
-| `bff.session.created` | - | Sessions created (also increments `bff.sessions.active`). |
-| `bff.session.invalidated` | `reason` | Sessions invalidated (`reason` = `logout`, `backchannel`, `admin`, …; also decrements `bff.sessions.active`). |
-| `bff.session.lock_cleanup_runs` | - | Stale-lock cleanup timer executions. |
-| `bff.session.stale_locks_cleaned` | - | Stale per-user refresh locks reclaimed. |
+| `porta.backend.requests` | `service`, `protocol`, `status_code` | Backend HTTP requests. |
+| `porta.backend.errors` | `service`, `protocol`, `status_code` | Backend requests with `status_code >= 400`. |
+| `porta.auth.failures` | `reason`, `provider` (optional) | Authentication failures (`reason` = `unauthenticated`, `provider_threw`). |
+| `porta.auth.successes` | `provider` (optional) | Successful authentications (`provider` = short provider name, e.g. `SessionAuthProvider`). |
+| `porta.auth.challenges` | `outcome` | Default challenge responses (`redirect` or `unauthorized`). |
+| `porta.auth.signin_failures` | `reason`, `outcome` | Sign-in callbacks the OIDC handler rejected. `reason` = `correlation_failed`, `invalid_callback`, `access_denied`, `idp_error`, `sign_in_failed`; `outcome` = `restarted`, `already_signed_in`, `error_page`, `rejected`, `unhandled`. See [sign-in failures](oidc.md#sign-in-failures). |
+| `porta.token.refreshes` | `reason` (optional) | Successful token refreshes at the IdP (cookie-session refresh, plus `reason` = `api_token` for API-token refreshes). |
+| `porta.token.refresh_failures` | `reason` (optional) | Failed token refreshes (`reason` = `invalid_grant`, `transient`, `session_terminated`, `api_token`). `session_terminated`: the IdP answered, but the session was terminated while the grant was under way; the new tokens are discarded. |
+| `porta.csrf.validation_failures` | `reason` | Antiforgery/CSRF validation failures (`reason` = `oidc_logout`, `session_admin`). |
+| `porta.session.created` | - | Sessions created. |
+| `porta.session.invalidated` | `reason` | Sessions invalidated (`reason` = `logout`, `backchannel`, `admin`, …). |
+| `porta.session.lock_cleanup_runs` | - | Stale-lock cleanup timer executions. |
+| `porta.session.stale_locks_cleaned` | - | Stale per-user refresh locks reclaimed. |
 
 ### Histograms
 
 | Metric | Unit | Tags | Description |
 |--------|------|------|-------------|
-| `bff.request.duration` | `ms` | `method`, `route`, `status_code` | End-to-end request processing time. Nonstandard HTTP methods collapse to `_OTHER` (OTel `http.request.method` convention); unrouted requests collapse to `route` = `unmatched`. Requires `UsePortaTelemetry()`. |
-| `bff.backend.duration` | `ms` | `service`, `protocol` | Backend call duration. |
-| `bff.transformation.duration` | `ms` | `strategy` | Time spent inside the transformer's `TransformAsync` (raw-forward records `strategy` = `RawForward:{name}`). |
-| `bff.auth.duration` | `ms` | `provider` | Time spent in `IAuthenticationProvider` resolution. |
-| `bff.request.size` | `bytes` | `method` | Incoming request body size (from `Content-Length`). Nonstandard HTTP methods collapse to `_OTHER`. Requires `UsePortaTelemetry()`. |
-| `bff.response.size` | `bytes` | `status_code` | Outgoing response body size. Requires `UsePortaTelemetry()`. |
+| `porta.request.duration` | `ms` | `method`, `route`, `status_code` | End-to-end request processing time. Nonstandard HTTP methods collapse to `_OTHER` (OTel `http.request.method` convention); unrouted requests collapse to `route` = `unmatched`. Requires `UsePortaTelemetry()`. |
+| `porta.backend.duration` | `ms` | `service`, `protocol` | Backend call duration. |
+| `porta.transformation.duration` | `ms` | `strategy` | Time spent inside the transformer's `TransformAsync` (raw-forward records `strategy` = `RawForward:{name}`). |
+| `porta.auth.duration` | `ms` | `provider` | Time spent in `IAuthenticationProvider` resolution. |
+| `porta.request.size` | `bytes` | `method` | Incoming request body size (from `Content-Length`). Nonstandard HTTP methods collapse to `_OTHER`. Requires `UsePortaTelemetry()`. |
+| `porta.response.size` | `bytes` | `status_code` | Outgoing response body size. Requires `UsePortaTelemetry()`. |
 
 Latency histograms use the OpenTelemetry `http.server.request.duration`-style buckets (`0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000` ms). Size histograms cover `256 B → 256 MiB` so the `MaxBackendResponseBytes` (10 MiB) and `MaxRawForwardResponseBytes` (100 MiB) caps land in real buckets.
 
@@ -85,20 +98,19 @@ Latency histograms use the OpenTelemetry `http.server.request.duration`-style bu
 
 | Metric | Description |
 |--------|-------------|
-| `bff.sessions.active` | Active sessions. Incremented on `bff.session.created`, decremented on `bff.session.invalidated`. See the [gauge note](#session-lifecycle-metrics-and-the-active-sessions-gauge) on expiry drift. |
-| `bff.requests.active` | In-flight requests. Requires `UsePortaTelemetry()`. |
+| `porta.requests.active` | In-flight requests. Requires `UsePortaTelemetry()`. |
 
 ## Span Hierarchy
 
-Activity names are the fixed category strings (`bff.transformation`, `bff.backend`); the specific transformer/backend is carried on a tag, not baked into the name (see the note under [Automatic Instrumentation](#automatic-instrumentation)). Porta's top-level endpoint span (`bff.transformation` here) is parented directly under the host's ambient ASP.NET Core request activity. The tags are shown in brackets below:
+Activity names are the fixed category strings (`porta.transformation`, `porta.backend`); the specific transformer/backend is carried on a tag, not baked into the name (see the note under [Automatic Instrumentation](#automatic-instrumentation)). Porta's top-level endpoint span (`porta.transformation` here) is parented directly under the host's ambient ASP.NET Core request activity. The tags are shown in brackets below:
 
 ```
 Incoming HTTP Request
 └── ASP.NET Core Activity (auto)
-    └── bff.transformation                [bff.transformation.strategy = EnrichedUserProfileTransformer]
-        ├── bff.backend                   [bff.backend.service = api.internal.com]
+    └── porta.transformation                [porta.transformation.strategy = EnrichedUserProfileTransformer]
+        ├── porta.backend                   [porta.backend.service = api.internal.com]
         │   └── HTTP GET api.internal.com (auto)
-        └── bff.backend                   [bff.backend.service = products.internal.com]
+        └── porta.backend                   [porta.backend.service = products.internal.com]
             └── HTTP GET products.internal.com (auto)
 ```
 
@@ -122,8 +134,8 @@ Activity tags emitted by `PortaActivitySource`. Source of truth is [`PortaActivi
 
 ### General
 
-- `bff.service.name`
-- `bff.component` - `"transformer"`, `"aggregator"`, `"backend"`, etc.
+- `porta.service.name`
+- `porta.component` - `"transformer"`, `"aggregator"`, `"backend"`, etc.
 
 ### HTTP
 
@@ -131,39 +143,36 @@ Activity tags emitted by `PortaActivitySource`. Source of truth is [`PortaActivi
 
 ### Backend
 
-- `bff.backend.service` - service hostname
-- `bff.backend.protocol` - `"http"`
-- `bff.backend.endpoint`, `bff.backend.operation`
+- `porta.backend.service` - service hostname
+- `porta.backend.protocol` - `"http"`
+- `porta.backend.endpoint`, `porta.backend.operation`
 
 ### Transformation
 
-- `bff.transformation.strategy` - transformer class name
-- `bff.transformation.rule`
+- `porta.transformation.strategy` - transformer class name
+- `porta.transformation.rule`
 
 ### Authentication
 
-- `bff.auth.provider` - `"SessionAuthProvider"`, `"JwtBearerAuthProvider"`, `"ReferenceTokenAuthProvider"`, etc.
-- `bff.auth.user_id`
-- `bff.auth.token_type`
-
-### Session
-
-- `bff.session.id`
-- `bff.session.user_id`
+- `porta.auth.provider` - `"SessionAuthProvider"`, `"JwtBearerAuthProvider"`, `"ReferenceTokenAuthProvider"`, etc.
+- `porta.auth.token_type`
 
 ### Health check
 
-- `bff.health.status`, `bff.health.backend_count`
+- `porta.health.status`, `porta.health.backend_count`
 
 ### Errors
 
-- `error.type`, `error.message`
+- `error.type` - always set on a failed span; the span's status description carries the same value.
+- `error.message` - only with `PortaCore:IncludeExceptionMessagesInTraces = true`.
+
+By default a failed span records the exception **type** only. Exception messages can quote fragments of a request body (a JSON parse error names the offending path and characters), internal host names, or anything a provider or transformer put into them - content the logs deliberately withhold, and traces are usually exported to a system with wider access and its own retention. Set `PortaCore:IncludeExceptionMessagesInTraces` to `true` when the trace backend is trusted with that content; the span status description, `error.message` and the exception event (message and stack trace) are then recorded as well. Fixed, Porta-authored messages such as `Request timed out` on a backend span are always present.
 
 Stack traces are intentionally **not** exposed as a tag (high cardinality + inner-exception messages frequently contain PII). Use `Activity.AddException(ex)` instead, which records the stack trace as event-scoped attributes per OpenTelemetry semantic conventions.
 
 ## Exporting Traces
 
-Traces are exported when `OTEL_EXPORTER_OTLP_ENDPOINT` is configured. The activity source is registered with OpenTelemetry in ServiceDefaults.
+Traces are exported when `OTEL_EXPORTER_OTLP_ENDPOINT` is configured and the tracer provider subscribes to the `b17s.Porta` source (`tracing.AddPortaInstrumentation()`, see the top of this page).
 
 ### Example: Jaeger
 

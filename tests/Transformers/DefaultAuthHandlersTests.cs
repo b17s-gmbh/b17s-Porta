@@ -80,15 +80,17 @@ public sealed class DefaultAuthHandlersTests
         [Theory]
         [InlineData(null)]
         [InlineData("")]
-        public async Task WithoutAccessToken_DoesNotSetHeader(string? token)
+        public async Task WithoutAccessToken_Throws(string? token)
         {
-            // Fail open here would forward `Authorization: Bearer ` (empty value), which
-            // many backends interpret as anonymous — silently downgrading permissions.
-            // The handler instead leaves the header unset and logs a warning.
+            // Sending the request without a credential - or with `Authorization: Bearer ` - turns
+            // a call on behalf of a user into an anonymous one. A backend that also serves
+            // anonymous callers answers it. The handler fails instead; BackendCaller turns that
+            // into a backend-auth failure and never sends the request.
             var handler = new BearerTokenAuthHandler(NullLogger<BearerTokenAuthHandler>.Instance);
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://backend.test/resource");
 
-            await handler.ApplyAuthAsync(request, Context(accessToken: token));
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => handler.ApplyAuthAsync(request, Context(accessToken: token)));
 
             Assert.Null(request.Headers.Authorization);
         }
@@ -175,7 +177,9 @@ public sealed class DefaultAuthHandlersTests
             var handler = new BasicAuthHandler(Options.Create(options), NullLogger<BasicAuthHandler>.Instance);
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://backend.test/resource");
 
-            await handler.ApplyAuthAsync(request, Context(backendName: "unknown"));
+            // The call fails; the request is never sent without the credential it was declared with.
+            await Assert.ThrowsAsync<BackendAuthConfigurationException>(
+                () => handler.ApplyAuthAsync(request, Context(backendName: "unknown")));
 
             Assert.Null(request.Headers.Authorization);
         }
@@ -218,7 +222,9 @@ public sealed class DefaultAuthHandlersTests
             var handler = new BasicAuthHandler(Options.Create(options), NullLogger<BasicAuthHandler>.Instance);
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://backend.test/resource");
 
-            await handler.ApplyAuthAsync(request, Context(backendName: "orders"));
+            // The call fails; the request is never sent without the credential it was declared with.
+            await Assert.ThrowsAsync<BackendAuthConfigurationException>(
+                () => handler.ApplyAuthAsync(request, Context(backendName: "orders")));
 
             Assert.Null(request.Headers.Authorization);
         }
@@ -241,7 +247,7 @@ public sealed class DefaultAuthHandlersTests
         }
 
         [Fact]
-        public async Task NoCredentialsConfigured_LeavesHeaderUnset()
+        public async Task NoCredentialsConfigured_Throws()
         {
             // Same fail-closed motivation as the BearerToken handler — sending
             // `Authorization: Basic <base64 of ":">` is a valid header that some backends
@@ -251,7 +257,9 @@ public sealed class DefaultAuthHandlersTests
                 NullLogger<BasicAuthHandler>.Instance);
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://backend.test/resource");
 
-            await handler.ApplyAuthAsync(request, Context(backendName: "anything"));
+            // The call fails; the request is never sent without the credential it was declared with.
+            await Assert.ThrowsAsync<BackendAuthConfigurationException>(
+                () => handler.ApplyAuthAsync(request, Context(backendName: "anything")));
 
             Assert.Null(request.Headers.Authorization);
         }
@@ -380,7 +388,9 @@ public sealed class DefaultAuthHandlersTests
             });
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://backend.test/resource");
 
-            await handler.ApplyAuthAsync(request, Context(backendName: "unknown"));
+            // The call fails; the request is never sent without the credential it was declared with.
+            await Assert.ThrowsAsync<BackendAuthConfigurationException>(
+                () => handler.ApplyAuthAsync(request, Context(backendName: "unknown")));
 
             Assert.Null(request.Headers.Authorization);
         }
@@ -413,13 +423,15 @@ public sealed class DefaultAuthHandlersTests
             });
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://backend.test/resource");
 
-            await handler.ApplyAuthAsync(request, Context(backendName: "orders"));
+            // The call fails; the request is never sent without the credential it was declared with.
+            await Assert.ThrowsAsync<BackendAuthConfigurationException>(
+                () => handler.ApplyAuthAsync(request, Context(backendName: "orders")));
 
             Assert.Null(request.Headers.Authorization);
         }
 
         [Fact]
-        public async Task NoTokenConfigured_LeavesHeaderUnset_AndWarns()
+        public async Task NoTokenConfigured_Throws()
         {
             // Same fail-closed motivation as BearerToken/BasicAuth: an empty Bearer value is a
             // valid header some backends treat as anonymous.
@@ -427,10 +439,11 @@ public sealed class DefaultAuthHandlersTests
             var handler = Handler(new BackendServiceOptions(), capture);
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://backend.test/resource");
 
-            await handler.ApplyAuthAsync(request, Context());
+            // The call fails; the request is never sent without the credential it was declared with.
+            await Assert.ThrowsAsync<BackendAuthConfigurationException>(
+                () => handler.ApplyAuthAsync(request, Context()));
 
             Assert.Null(request.Headers.Authorization);
-            Assert.Contains(capture.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains("no token"));
         }
     }
 

@@ -29,7 +29,7 @@ public static class TransformerExtensions
         ArgumentNullException.ThrowIfNull(endpoints);
 
         // Note: Transformer registration is validated at request time, not at startup
-        // Transformers must be registered beforehand via AddTransformer<T>()
+        // Transformers must be registered beforehand via AddPortaTransformer<T>()
         return new(endpoints, endpoints.ServiceProvider);
     }
 
@@ -57,11 +57,11 @@ public static class TransformerExtensions
     /// The transformer type to register as a scoped service. Must implement
     /// <see cref="ITransformer{TRequest, TResponse}"/> or <see cref="ITransformer{TResponse}"/>
     /// (both extend the <see cref="ITransformer"/> marker). Raw forwarding transformers are
-    /// registered via <see cref="RawForwardExtensions.AddRawForwardTransformer{TTransformer}"/> instead.
+    /// registered via <see cref="RawForwardExtensions.AddPortaRawForwardTransformer{TTransformer}"/> instead.
     /// </typeparam>
     /// <param name="services">The service collection.</param>
     /// <returns>The service collection for chaining.</returns>
-    public static IServiceCollection AddTransformer<TTransformer>(this IServiceCollection services)
+    public static IServiceCollection AddPortaTransformer<TTransformer>(this IServiceCollection services)
         where TTransformer : class, ITransformer
     {
         ArgumentNullException.ThrowIfNull(services);
@@ -70,9 +70,20 @@ public static class TransformerExtensions
         return services;
     }
 
+    /// <inheritdoc cref="AddPortaTransformer{TTransformer}"/>
+    [Obsolete("Use AddPortaTransformer instead. This alias will be removed in 1.0.")]
+    public static IServiceCollection AddTransformer<TTransformer>(this IServiceCollection services)
+        where TTransformer : class, ITransformer
+        => services.AddPortaTransformer<TTransformer>();
+
+    /// <inheritdoc cref="AddPortaTransformerTypes"/>
+    [Obsolete("Use AddPortaTransformerTypes instead. This alias will be removed in 1.0.")]
+    public static IServiceCollection AddTransformerTypes(this IServiceCollection services, params Type[] transformerTypes)
+        => services.AddPortaTransformerTypes(transformerTypes);
+
     /// <summary>
     /// Registers multiple transformer types at once. Equivalent to calling
-    /// <see cref="AddTransformer{TTransformer}"/> for each type.
+    /// <see cref="AddPortaTransformer{TTransformer}"/> for each type.
     /// </summary>
     /// <param name="services">The service collection.</param>
     /// <param name="transformerTypes">
@@ -81,14 +92,14 @@ public static class TransformerExtensions
     /// </param>
     /// <returns>The service collection for chaining.</returns>
     /// <exception cref="ArgumentException">A type does not implement a transformer interface.</exception>
-    public static IServiceCollection AddTransformerTypes(this IServiceCollection services, params Type[] transformerTypes)
+    public static IServiceCollection AddPortaTransformerTypes(this IServiceCollection services, params Type[] transformerTypes)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(transformerTypes);
 
         foreach (var type in transformerTypes)
         {
-            // Mirror the compile-time bound on AddTransformer<T>: catching a non-transformer
+            // Mirror the compile-time bound on AddPortaTransformer<T>: catching a non-transformer
             // here turns a request-time resolution surprise into a registration-time error.
             if (!typeof(ITransformer).IsAssignableFrom(type))
             {
@@ -168,45 +179,96 @@ public sealed class PassThroughEndpointBuilder<TResponse>
     public PassThroughEndpointBuilder<TResponse> ToBackend(string method, string url, ContentType contentType = ContentType.Json)
     {
         _inner.ToBackend(method, url, contentType);
+        // The last To* call names the backend: a GraphQL operation declared before it no longer applies.
+        _inner.SetPassThroughGraphQL(null);
         return this;
     }
 
     /// <summary>Specifies a GET backend URL.</summary>
     /// <param name="url">Backend URL (supports Kubernetes service names: http://user-service/api/users)</param>
-    /// <param name="contentType">Content type for serializing request body. Default: JSON</param>
+    /// <param name="contentType">Has no effect on a pass-through endpoint, which sends no request body; present for parity with <c>MapTransformer</c>.</param>
     public PassThroughEndpointBuilder<TResponse> ToGet(string url, ContentType contentType = ContentType.Json) => ToBackend("GET", url, contentType);
 
     /// <summary>Specifies a POST backend URL.</summary>
     /// <param name="url">Backend URL (supports Kubernetes service names: http://user-service/api/users)</param>
-    /// <param name="contentType">Content type for serializing request body. Default: JSON</param>
+    /// <param name="contentType">Has no effect on a pass-through endpoint, which sends no request body; present for parity with <c>MapTransformer</c>.</param>
     public PassThroughEndpointBuilder<TResponse> ToPost(string url, ContentType contentType = ContentType.Json) => ToBackend("POST", url, contentType);
 
     /// <summary>Specifies a PUT backend URL.</summary>
     /// <param name="url">Backend URL (supports Kubernetes service names: http://user-service/api/users)</param>
-    /// <param name="contentType">Content type for serializing request body. Default: JSON</param>
+    /// <param name="contentType">Has no effect on a pass-through endpoint, which sends no request body; present for parity with <c>MapTransformer</c>.</param>
     public PassThroughEndpointBuilder<TResponse> ToPut(string url, ContentType contentType = ContentType.Json) => ToBackend("PUT", url, contentType);
 
     /// <summary>Specifies a DELETE backend URL.</summary>
     /// <param name="url">Backend URL (supports Kubernetes service names: http://user-service/api/users)</param>
-    /// <param name="contentType">Content type for serializing request body. Default: JSON</param>
+    /// <param name="contentType">Has no effect on a pass-through endpoint, which sends no request body; present for parity with <c>MapTransformer</c>.</param>
     public PassThroughEndpointBuilder<TResponse> ToDelete(string url, ContentType contentType = ContentType.Json) => ToBackend("DELETE", url, contentType);
 
     /// <summary>Specifies a PATCH backend URL.</summary>
     /// <param name="url">Backend URL (supports Kubernetes service names: http://user-service/api/users)</param>
-    /// <param name="contentType">Content type for serializing request body. Default: JSON</param>
+    /// <param name="contentType">Has no effect on a pass-through endpoint, which sends no request body; present for parity with <c>MapTransformer</c>.</param>
     public PassThroughEndpointBuilder<TResponse> ToPatch(string url, ContentType contentType = ContentType.Json) => ToBackend("PATCH", url, contentType);
 
     /// <summary>Forwards to backend using the same HTTP method as the incoming request.</summary>
     public PassThroughEndpointBuilder<TResponse> ToAny(string url)
     {
         _inner.ToAny(url);
+        _inner.SetPassThroughGraphQL(null);
         return this;
     }
 
-    /// <summary>Configures the backend as a GraphQL endpoint (POST).</summary>
+    /// <summary>
+    /// Points the endpoint at a GraphQL backend without declaring an operation. A pass-through
+    /// endpoint sends no request body, so the backend receives an empty POST - no query - and the
+    /// response is not unwrapped from its <c>data</c> envelope. Use the overload that takes the
+    /// query and data path instead.
+    /// </summary>
+    // Obsolete rather than refused at startup: the call never produced a usable GraphQL response,
+    // but an application using it boots today, and a compiler warning names the replacement
+    // without changing what the endpoint does.
+    [Obsolete("A pass-through endpoint sends no request body, so this posts no GraphQL query to the backend. " +
+              "Use ToGraphQL(url, query, dataPath, variables, operationName), or MapTransformer<...>() with " +
+              "context.BackendCaller.CallGraphQLAsync(...) for full control.")]
     public PassThroughEndpointBuilder<TResponse> ToGraphQL(string url)
     {
         _inner.ToGraphQL(url);
+        _inner.SetPassThroughGraphQL(null);
+        return this;
+    }
+
+    /// <summary>
+    /// Forwards to a GraphQL backend: posts <paramref name="query"/> in the GraphQL request
+    /// envelope and returns the value found at <paramref name="dataPath"/> in the response's
+    /// <c>data</c> object as <typeparamref name="TResponse"/>. The call goes through
+    /// <see cref="IBackendCaller.CallGraphQLAsync{TResponse}"/>, so a response that carries <c>errors</c>
+    /// (GraphQL reports them with HTTP 200) is answered with the mapped status and its error
+    /// message instead of being returned as a success.
+    /// </summary>
+    /// <param name="url">The GraphQL endpoint URL. Route placeholders are filled in as for the other <c>To*</c> methods.</param>
+    /// <param name="query">The GraphQL document.</param>
+    /// <param name="dataPath">
+    /// Dot-separated path of the value to extract from the response's <c>data</c> object, e.g.
+    /// <c>"product"</c> for <c>{"data":{"product":{...}}}</c> or <c>"user.orders"</c>.
+    /// </param>
+    /// <param name="variables">
+    /// Optional factory for the operation's variables, invoked once per request - typically from
+    /// route values or query parameters: <c>ctx =&gt; new { id = ctx.RouteValues["id"] }</c>.
+    /// </param>
+    /// <param name="operationName">Optional operation name when the document holds several operations.</param>
+    /// <exception cref="ArgumentException"><paramref name="url"/>, <paramref name="query"/> or <paramref name="dataPath"/> is null or blank.</exception>
+    public PassThroughEndpointBuilder<TResponse> ToGraphQL(
+        string url,
+        string query,
+        string dataPath,
+        Func<TransformerContext, object?>? variables = null,
+        string? operationName = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(url);
+        ArgumentException.ThrowIfNullOrWhiteSpace(query);
+        ArgumentException.ThrowIfNullOrWhiteSpace(dataPath);
+
+        _inner.ToGraphQL(url);
+        _inner.SetPassThroughGraphQL(new PassThroughGraphQLOperation(query, dataPath, variables, operationName));
         return this;
     }
 
@@ -271,10 +333,19 @@ public sealed class PassThroughEndpointBuilder<TResponse>
         return this;
     }
 
-    /// <summary>Enables automatic retries for transient failures.</summary>
-    public PassThroughEndpointBuilder<TResponse> WithRetries(int maxAttempts = 3)
+    /// <summary>
+    /// Enables automatic retries for transient failures. Only idempotent backend methods are
+    /// retried unless <paramref name="retryNonIdempotent"/> is set.
+    /// </summary>
+    /// <param name="maxAttempts">Number of retry attempts, capped by <see cref="Configuration.PortaCoreOptions.MaxRetryAttempts"/>.</param>
+    /// <param name="retryNonIdempotent">
+    /// Also retry <c>POST</c> and <c>PATCH</c>. Off by default: a retry after a timeout or a 5xx
+    /// may repeat a write the backend already performed. Turn it on only where the backend
+    /// deduplicates (idempotency key) or the operation is repeatable.
+    /// </param>
+    public PassThroughEndpointBuilder<TResponse> WithRetries(int maxAttempts = 3, bool retryNonIdempotent = false)
     {
-        _inner.WithRetries(maxAttempts);
+        _inner.WithRetries(maxAttempts, retryNonIdempotent);
         return this;
     }
 
@@ -289,6 +360,28 @@ public sealed class PassThroughEndpointBuilder<TResponse>
         IEnumerable<string>? destinationHosts = null)
     {
         _inner.AllowForwardingHeaders(headers, destinationHosts);
+        return this;
+    }
+
+    /// <summary>
+    /// Restricts which query parameters of the incoming request are forwarded to the backend. By
+    /// default a pass-through endpoint appends the whole inbound query string to the backend URL;
+    /// after this call only the listed names are forwarded (an empty list forwards none). See
+    /// <see cref="TransformerEndpointBuilderBase{TTransformer, TBuilder}.AllowForwardingQueryParameters"/>.
+    /// </summary>
+    public PassThroughEndpointBuilder<TResponse> AllowForwardingQueryParameters(IEnumerable<string> names)
+    {
+        _inner.AllowForwardingQueryParameters(names);
+        return this;
+    }
+
+    /// <summary>
+    /// Forwards no query parameter of the incoming request to the backend. See
+    /// <see cref="TransformerEndpointBuilderBase{TTransformer, TBuilder}.ForwardNoQueryParameters"/>.
+    /// </summary>
+    public PassThroughEndpointBuilder<TResponse> ForwardNoQueryParameters()
+    {
+        _inner.ForwardNoQueryParameters();
         return this;
     }
 

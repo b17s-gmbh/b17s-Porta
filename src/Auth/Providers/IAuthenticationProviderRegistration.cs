@@ -7,7 +7,7 @@ namespace b17s.Porta.Auth.Providers;
 /// </summary>
 /// <remarks>
 /// The registration extensions (<c>AddPortaJwtAuthentication</c>,
-/// <c>AddReferenceTokenAuthentication</c>, <c>AddPortaAuthProvider&lt;T&gt;</c>)
+/// <c>AddPortaReferenceTokenAuthentication</c>, <c>AddPortaAuthProvider&lt;T&gt;</c>)
 /// register their provider under this marker interface. The DI factory for
 /// <see cref="IAuthenticationProvider"/> resolves all
 /// <see cref="IAuthenticationProviderRegistration"/> instances and either

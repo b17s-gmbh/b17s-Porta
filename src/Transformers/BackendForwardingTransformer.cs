@@ -13,6 +13,35 @@ internal sealed class BackendForwardingTransformer<TResponse> : ITransformer<TRe
     public async Task<TResponse> TransformAsync(TransformerContext context)
     {
         var backendRequest = (BackendRequest)context.Properties["BackendRequest"];
+
+        // ToGraphQL(url, query, dataPath, ...): the endpoint declared the operation, so the call
+        // goes through CallGraphQLAsync - the query is posted in the GraphQL envelope, the value
+        // at dataPath is returned and a response carrying errors counts as a failure.
+        if (context.Properties.TryGetValue(PassThroughGraphQLOperation.PropertyKey, out var declared)
+            && declared is PassThroughGraphQLOperation operation)
+        {
+            var graphQLResult = await context.BackendCaller.CallGraphQLAsync<TResponse>(
+                backendRequest,
+                operation.Query,
+                operation.Variables?.Invoke(context),
+                operation.DataPath,
+                operation.OperationName,
+                context.CancellationToken);
+
+            if (graphQLResult.IsSuccess)
+            {
+                return graphQLResult.Data!;
+            }
+
+            // Same relay as TransformerBase.WriteGraphQLErrorResponseAsync: the result already
+            // carries the mapped status and a client-safe message.
+            context.HttpContext.Response.StatusCode = graphQLResult.MappedStatusCode;
+            await context.HttpContext.Response.WriteAsJsonAsync(
+                new { error = graphQLResult.Error ?? "GraphQL operation failed" },
+                context.CancellationToken);
+            return default!;
+        }
+
         var result = await context.BackendCaller.CallAsync<TResponse>(backendRequest, context.CancellationToken);
 
         if (result.IsSuccess)
@@ -32,4 +61,19 @@ internal sealed class BackendForwardingTransformer<TResponse> : ITransformer<TRe
             context.CancellationToken);
         return default!;
     }
+}
+
+/// <summary>
+/// The GraphQL operation a pass-through endpoint declared with
+/// <c>ToGraphQL(url, query, dataPath, ...)</c>. Travels to
+/// <see cref="BackendForwardingTransformer{TResponse}"/> on the transformer context, next to the
+/// <c>BackendRequest</c> the endpoint handler builds.
+/// </summary>
+internal sealed record PassThroughGraphQLOperation(
+    string Query,
+    string DataPath,
+    Func<TransformerContext, object?>? Variables,
+    string? OperationName)
+{
+    public const string PropertyKey = "Porta.PassThroughGraphQLOperation";
 }

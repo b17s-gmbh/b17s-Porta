@@ -291,9 +291,64 @@ public sealed class ClientAssertionSignerTests
         Assert.Equal("client-1", first.Subject);
         Assert.Equal([Audience], first.Audiences);
         Assert.Equal("JWT", first.Typ);
-        Assert.Equal(now.ToUnixTimeSeconds(), new DateTimeOffset(first.IssuedAt).ToUnixTimeSeconds());
-        Assert.Equal(TimeSpan.FromMinutes(1), first.ValidTo - first.IssuedAt);
+        Assert.Equal(now.ToUnixTimeSeconds() + 60, new DateTimeOffset(first.ValidTo).ToUnixTimeSeconds());
         // RFC 7523 §3: jti must be unique so the IdP can reject replays.
         Assert.NotEqual(first.Id, second.Id);
+    }
+
+    [Fact]
+    public void Assertion_IsAlreadyValid_ForAnIdpWhoseClockIsAFewSecondsBehind()
+    {
+        // nbf and iat used to be this host's "now": to an IdP whose clock is three seconds
+        // behind and that allows no skew, such an assertion is not valid yet.
+        using var key = TestSigningKey.Rsa();
+        using var signer = Load(new PrivateKeyJwtOptions { Key = key.Pkcs8Pem });
+        var now = DateTimeOffset.UtcNow;
+        var idpNow = now.AddSeconds(-3).ToUnixTimeSeconds();
+
+        var jwt = new JsonWebToken(signer.CreateAssertion("client-1", Audience, now));
+
+        Assert.True(new DateTimeOffset(jwt.ValidFrom).ToUnixTimeSeconds() <= idpNow, "nbf is in the IdP's future");
+        Assert.True(new DateTimeOffset(jwt.IssuedAt).ToUnixTimeSeconds() <= idpNow, "iat is in the IdP's future");
+        Assert.Equal(jwt.ValidFrom, jwt.IssuedAt);
+        Assert.Equal(
+            now.ToUnixTimeSeconds() - (long)ClientAssertionSigner.ClockSkewAllowance.TotalSeconds,
+            new DateTimeOffset(jwt.IssuedAt).ToUnixTimeSeconds());
+    }
+
+    [Fact]
+    public void Dispose_ReleasesThePrivateKey()
+    {
+        using var key = TestSigningKey.Rsa();
+        var signer = Load(new PrivateKeyJwtOptions { Key = key.Pkcs8Pem });
+
+        signer.Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() => Sign(signer));
+    }
+
+    [Fact]
+    public void CreateOwningKey_KeyThatMakesNoSigner_IsDisposed()
+    {
+        // The Zitadel key file path imported the key and then failed on it (here: under 2048
+        // bits) without releasing it.
+        var key = RSA.Create(1024);
+
+        var ex = Assert.Throws<InvalidOperationException>(() => ClientAssertionSigner.CreateOwningKey(
+            key, new PrivateKeyJwtOptions(), keyId: "kid", certificateDer: null, keyFileClientId: "client"));
+
+        Assert.Contains("at least 2048 bits", ex.Message);
+        Assert.Throws<ObjectDisposedException>(() => key.ExportParameters(includePrivateParameters: false));
+    }
+
+    [Fact]
+    public void ZitadelKeyFile_KeyUnder2048Bits_IsRejected()
+    {
+        using var key = TestSigningKey.Rsa(1024);
+
+        var ex = Assert.Throws<InvalidOperationException>(
+            () => Load(new PrivateKeyJwtOptions { Key = key.ZitadelKeyFile() }));
+
+        Assert.Contains("at least 2048 bits", ex.Message);
     }
 }

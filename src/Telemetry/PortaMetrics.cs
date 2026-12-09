@@ -25,6 +25,7 @@ internal sealed class PortaMetrics
     private readonly Counter<long> _authenticationFailures;
     private readonly Counter<long> _authenticationSuccesses;
     private readonly Counter<long> _authenticationChallenges;
+    private readonly Counter<long> _signInFailures;
     private readonly Counter<long> _tokenRefreshes;
     private readonly Counter<long> _tokenRefreshFailures;
     private readonly Counter<long> _backendRequests;
@@ -44,7 +45,6 @@ internal sealed class PortaMetrics
     private readonly Histogram<long> _responseSize;
 
     // UpDownCounters
-    private readonly UpDownCounter<long> _activeSessions;
     private readonly UpDownCounter<long> _activeRequests;
 
     /// <summary>
@@ -62,51 +62,55 @@ internal sealed class PortaMetrics
 
         // Initialize counters
         _authenticationFailures = _meter.CreateCounter<long>(
-            "bff.auth.failures",
+            "porta.auth.failures",
             description: "Number of authentication failures");
 
         _authenticationSuccesses = _meter.CreateCounter<long>(
-            "bff.auth.successes",
+            "porta.auth.successes",
             description: "Number of successful authentications");
 
         _authenticationChallenges = _meter.CreateCounter<long>(
-            "bff.auth.challenges",
+            "porta.auth.challenges",
             description: "Number of authentication challenges by response outcome");
 
+        _signInFailures = _meter.CreateCounter<long>(
+            "porta.auth.signin_failures",
+            description: "Number of rejected sign-in callbacks by reason and response outcome");
+
         _tokenRefreshes = _meter.CreateCounter<long>(
-            "bff.token.refreshes",
+            "porta.token.refreshes",
             description: "Number of token refreshes");
 
         _tokenRefreshFailures = _meter.CreateCounter<long>(
-            "bff.token.refresh_failures",
+            "porta.token.refresh_failures",
             description: "Number of token refresh failures");
 
         _backendRequests = _meter.CreateCounter<long>(
-            "bff.backend.requests",
+            "porta.backend.requests",
             description: "Number of backend requests");
 
         _backendErrors = _meter.CreateCounter<long>(
-            "bff.backend.errors",
+            "porta.backend.errors",
             description: "Number of backend errors");
 
         _csrfValidationFailures = _meter.CreateCounter<long>(
-            "bff.csrf.validation_failures",
+            "porta.csrf.validation_failures",
             description: "Number of CSRF validation failures");
 
         _sessionCreated = _meter.CreateCounter<long>(
-            "bff.session.created",
+            "porta.session.created",
             description: "Number of sessions created");
 
         _sessionInvalidated = _meter.CreateCounter<long>(
-            "bff.session.invalidated",
+            "porta.session.invalidated",
             description: "Number of sessions invalidated");
 
         _lockCleanupRuns = _meter.CreateCounter<long>(
-            "bff.session.lock_cleanup_runs",
+            "porta.session.lock_cleanup_runs",
             description: "Number of stale lock cleanup timer executions");
 
         _staleLocksCleaned = _meter.CreateCounter<long>(
-            "bff.session.stale_locks_cleaned",
+            "porta.session.stale_locks_cleaned",
             description: "Number of stale user refresh locks cleaned up");
 
         // Initialize histograms.
@@ -121,55 +125,51 @@ internal sealed class PortaMetrics
         // MaxRawForwardResponseBytes = 100 MiB) land in real buckets with
         // headroom above the cap.
         _requestDuration = _meter.CreateHistogram<double>(
-            "bff.request.duration",
+            "porta.request.duration",
             unit: "ms",
             description: "Request processing duration",
             advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = LatencyBucketsMs });
 
         _backendCallDuration = _meter.CreateHistogram<double>(
-            "bff.backend.duration",
+            "porta.backend.duration",
             unit: "ms",
             description: "Backend call duration",
             advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = LatencyBucketsMs });
 
         _transformationDuration = _meter.CreateHistogram<double>(
-            "bff.transformation.duration",
+            "porta.transformation.duration",
             unit: "ms",
             description: "Transformation processing duration",
             advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = LatencyBucketsMs });
 
         _authenticationDuration = _meter.CreateHistogram<double>(
-            "bff.auth.duration",
+            "porta.auth.duration",
             unit: "ms",
             description: "Authentication processing duration",
             advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = LatencyBucketsMs });
 
         _requestSize = _meter.CreateHistogram<long>(
-            "bff.request.size",
+            "porta.request.size",
             unit: "bytes",
             description: "Request body size in bytes",
             advice: new InstrumentAdvice<long> { HistogramBucketBoundaries = SizeBucketsBytes });
 
         _responseSize = _meter.CreateHistogram<long>(
-            "bff.response.size",
+            "porta.response.size",
             unit: "bytes",
             description: "Response body size in bytes",
             advice: new InstrumentAdvice<long> { HistogramBucketBoundaries = SizeBucketsBytes });
 
         // Initialize up-down counters
-        _activeSessions = _meter.CreateUpDownCounter<long>(
-            "bff.sessions.active",
-            description: "Number of active sessions");
-
         _activeRequests = _meter.CreateUpDownCounter<long>(
-            "bff.requests.active",
+            "porta.requests.active",
             description: "Number of active requests");
     }
 
     // Authentication metrics
 
     /// <summary>
-    /// Increments the <c>bff.auth.failures</c> counter to record a failed authentication attempt.
+    /// Increments the <c>porta.auth.failures</c> counter to record a failed authentication attempt.
     /// </summary>
     /// <param name="reason">The reason the authentication failed, recorded as the <c>reason</c> tag.</param>
     /// <param name="provider">The authentication provider, recorded as the <c>provider</c> tag when supplied.</param>
@@ -186,7 +186,7 @@ internal sealed class PortaMetrics
     }
 
     /// <summary>
-    /// Increments the <c>bff.auth.successes</c> counter to record a successful authentication.
+    /// Increments the <c>porta.auth.successes</c> counter to record a successful authentication.
     /// </summary>
     /// <param name="provider">The authentication provider, recorded as the <c>provider</c> tag when supplied.</param>
     public void RecordAuthenticationSuccess(string? provider = null)
@@ -202,11 +202,18 @@ internal sealed class PortaMetrics
     public void RecordAuthenticationChallenge(string outcome)
         => _authenticationChallenges.Add(1, new KeyValuePair<string, object?>("outcome", outcome));
 
+    /// <summary>Records a rejected sign-in callback and how it was answered.</summary>
+    public void RecordSignInFailure(string reason, string outcome)
+        => _signInFailures.Add(
+            1,
+            new KeyValuePair<string, object?>("reason", reason),
+            new KeyValuePair<string, object?>("outcome", outcome));
+
     // Token metrics
 
     /// <summary>
-    /// Records a token refresh outcome, incrementing <c>bff.token.refreshes</c> on success
-    /// or <c>bff.token.refresh_failures</c> on failure.
+    /// Records a token refresh outcome, incrementing <c>porta.token.refreshes</c> on success
+    /// or <c>porta.token.refresh_failures</c> on failure.
     /// </summary>
     /// <param name="success"><see langword="true"/> if the refresh succeeded; otherwise <see langword="false"/>.</param>
     /// <param name="reason">An optional reason, recorded as the <c>reason</c> tag when supplied.</param>
@@ -225,8 +232,8 @@ internal sealed class PortaMetrics
     // Backend metrics
 
     /// <summary>
-    /// Increments the <c>bff.backend.requests</c> counter for a backend request, and additionally
-    /// increments <c>bff.backend.errors</c> when the status code indicates an error (>= 400).
+    /// Increments the <c>porta.backend.requests</c> counter for a backend request, and additionally
+    /// increments <c>porta.backend.errors</c> when the status code indicates an error (>= 400).
     /// </summary>
     /// <param name="service">The backend service name, recorded as the <c>service</c> tag.</param>
     /// <param name="protocol">The protocol used to reach the backend, recorded as the <c>protocol</c> tag.</param>
@@ -249,7 +256,7 @@ internal sealed class PortaMetrics
     }
 
     /// <summary>
-    /// Records the duration of a backend call on the <c>bff.backend.duration</c> histogram.
+    /// Records the duration of a backend call on the <c>porta.backend.duration</c> histogram.
     /// </summary>
     /// <param name="durationMs">The backend call duration in milliseconds.</param>
     /// <param name="service">The backend service name, recorded as the <c>service</c> tag.</param>
@@ -268,7 +275,7 @@ internal sealed class PortaMetrics
     // CSRF metrics
 
     /// <summary>
-    /// Increments the <c>bff.csrf.validation_failures</c> counter to record a CSRF validation failure.
+    /// Increments the <c>porta.csrf.validation_failures</c> counter to record a CSRF validation failure.
     /// </summary>
     /// <param name="reason">The reason validation failed, recorded as the <c>reason</c> tag.</param>
     public void RecordCsrfValidationFailure(string reason)
@@ -284,18 +291,19 @@ internal sealed class PortaMetrics
     // Session metrics
 
     /// <summary>
-    /// Records creation of a session: increments the <c>bff.session.created</c> counter and the
-    /// <c>bff.sessions.active</c> up-down counter.
+    /// Records creation of a session: increments the <c>porta.session.created</c> counter.
     /// </summary>
-    public void RecordSessionCreated()
-    {
-        _sessionCreated.Add(1);
-        _activeSessions.Add(1);
-    }
+    /// <remarks>
+    /// There is deliberately no "active sessions" instrument. A process-local up/down counter
+    /// cannot be one: sessions that simply expire are never subtracted, a sign-in on one replica
+    /// and the sign-out on another leave both wrong, and a restart resets it. Derive the figure
+    /// from the two counters (created minus invalidated, over a window) or from the session store.
+    /// </remarks>
+    public void RecordSessionCreated() => _sessionCreated.Add(1);
 
     /// <summary>
-    /// Records invalidation of a session: increments the <c>bff.session.invalidated</c> counter
-    /// (tagged with the reason) and decrements the untagged <c>bff.sessions.active</c> up-down counter.
+    /// Records invalidation of a session: increments the <c>porta.session.invalidated</c> counter
+    /// (tagged with the reason).
     /// </summary>
     /// <param name="reason">The reason the session was invalidated, recorded as the <c>reason</c> tag on the counter.</param>
     public void RecordSessionInvalidated(string reason)
@@ -306,17 +314,12 @@ internal sealed class PortaMetrics
         };
 
         _sessionInvalidated.Add(1, tags);
-        // The active-sessions gauge is incremented untagged on creation, so it must be
-        // decremented untagged too. The invalidation reason lives on _sessionInvalidated;
-        // attaching it here would split the gauge into per-reason series that never net
-        // back to the created (untagged) series.
-        _activeSessions.Add(-1);
     }
 
     // Request metrics
 
     /// <summary>
-    /// Records the end-to-end processing duration of a request on the <c>bff.request.duration</c> histogram.
+    /// Records the end-to-end processing duration of a request on the <c>porta.request.duration</c> histogram.
     /// </summary>
     /// <param name="durationMs">The request processing duration in milliseconds.</param>
     /// <param name="method">
@@ -346,7 +349,7 @@ internal sealed class PortaMetrics
     }
 
     /// <summary>
-    /// Records transformation processing duration on the <c>bff.transformation.duration</c> histogram.
+    /// Records transformation processing duration on the <c>porta.transformation.duration</c> histogram.
     /// </summary>
     /// <param name="durationMs">The transformation processing duration in milliseconds.</param>
     /// <param name="strategy">The transformation strategy, recorded as the <c>strategy</c> tag.</param>
@@ -361,7 +364,7 @@ internal sealed class PortaMetrics
     }
 
     /// <summary>
-    /// Records authentication processing duration on the <c>bff.auth.duration</c> histogram.
+    /// Records authentication processing duration on the <c>porta.auth.duration</c> histogram.
     /// </summary>
     /// <param name="durationMs">The authentication processing duration in milliseconds.</param>
     /// <param name="provider">The authentication provider, recorded as the <c>provider</c> tag.</param>
@@ -376,7 +379,7 @@ internal sealed class PortaMetrics
     }
 
     /// <summary>
-    /// Records the request body size on the <c>bff.request.size</c> histogram.
+    /// Records the request body size on the <c>porta.request.size</c> histogram.
     /// </summary>
     /// <param name="bytes">The request body size in bytes.</param>
     /// <param name="method">
@@ -394,7 +397,7 @@ internal sealed class PortaMetrics
     }
 
     /// <summary>
-    /// Records the response body size on the <c>bff.response.size</c> histogram.
+    /// Records the response body size on the <c>porta.response.size</c> histogram.
     /// </summary>
     /// <param name="bytes">The response body size in bytes.</param>
     /// <param name="statusCode">The response status code, recorded as the <c>status_code</c> tag.</param>
@@ -411,20 +414,20 @@ internal sealed class PortaMetrics
     // Active request tracking
 
     /// <summary>
-    /// Increments the <c>bff.requests.active</c> up-down counter to track an in-flight request.
+    /// Increments the <c>porta.requests.active</c> up-down counter to track an in-flight request.
     /// </summary>
     public void IncrementActiveRequests() => _activeRequests.Add(1);
 
     /// <summary>
-    /// Decrements the <c>bff.requests.active</c> up-down counter when an in-flight request completes.
+    /// Decrements the <c>porta.requests.active</c> up-down counter when an in-flight request completes.
     /// </summary>
     public void DecrementActiveRequests() => _activeRequests.Add(-1);
 
     // Lock cleanup metrics
 
     /// <summary>
-    /// Records a stale-lock cleanup run: increments the <c>bff.session.lock_cleanup_runs</c> counter,
-    /// and increments <c>bff.session.stale_locks_cleaned</c> by the number of locks removed when greater than zero.
+    /// Records a stale-lock cleanup run: increments the <c>porta.session.lock_cleanup_runs</c> counter,
+    /// and increments <c>porta.session.stale_locks_cleaned</c> by the number of locks removed when greater than zero.
     /// </summary>
     /// <param name="staleLocksCleaned">The number of stale user refresh locks cleaned up during this run.</param>
     public void RecordLockCleanup(int staleLocksCleaned)

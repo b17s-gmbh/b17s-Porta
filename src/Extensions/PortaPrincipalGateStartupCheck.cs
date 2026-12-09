@@ -1,9 +1,10 @@
 using b17s.Porta.Transformers;
 
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace b17s.Porta.Extensions;
@@ -27,15 +28,24 @@ namespace b17s.Porta.Extensions;
 /// that a scheme is actually wired to authenticate the gated endpoints. A misrouted multi-scheme setup
 /// (e.g. the gated endpoints forward to a scheme that never populates the principal) still passes. It
 /// catches the common "no scheme registered at all" mistake, not every authentication misconfiguration.
+/// <para/>
+/// A startup filter, not a hosted service: hosted services start before the request pipeline is
+/// built, and only building the pipeline hands the mapped endpoints to routing - a hosted service
+/// sees none. The filter runs the check once the pipeline is configured and before the server
+/// accepts a connection.
 /// </remarks>
 internal sealed class PortaPrincipalGateStartupCheck(
     ILogger<PortaPrincipalGateStartupCheck> logger,
-    IServiceProvider services) : IHostedService
+    IServiceProvider services) : IStartupFilter
 {
-    public async Task StartAsync(CancellationToken cancellationToken)
+    public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
     {
-        // Endpoints are mapped during pipeline build, before hosted services start, so the data
-        // sources are populated by the time this runs.
+        next(app);
+        Verify();
+    };
+
+    internal void Verify()
+    {
         var requiresPrincipal = services.GetServices<EndpointDataSource>()
             .SelectMany(source => source.Endpoints)
             .Any(endpoint =>
@@ -46,21 +56,22 @@ internal sealed class PortaPrincipalGateStartupCheck(
             return;
         }
 
+        // Blocking: a startup filter has no asynchronous form, and nothing serves requests yet.
+        // The framework's scheme provider answers from memory.
         var schemeProvider = services.GetService<IAuthenticationSchemeProvider>();
-        var hasScheme = schemeProvider is not null && (await schemeProvider.GetAllSchemesAsync()).Any();
+        var hasScheme = schemeProvider is not null
+            && schemeProvider.GetAllSchemesAsync().GetAwaiter().GetResult().Any();
 
         if (!hasScheme)
         {
             logger.NoAuthenticationSchemeForPrincipalGate();
         }
     }
-
-    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
 internal static partial class PortaPrincipalGateStartupCheckLogging
 {
-    [LoggerMessage(EventId = 14700, Level = LogLevel.Critical,
+    [LoggerMessage(EventId = 14707, Level = LogLevel.Critical,
         Message = "Porta: one or more endpoints require an authenticated user (RequireAuthorization) but no " +
                   "ASP.NET Core authentication scheme is registered to populate HttpContext.User - those " +
                   "endpoints will reject every request with 401. Register a scheme (AddPortaAuthentication, " +

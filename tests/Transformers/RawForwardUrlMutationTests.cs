@@ -67,8 +67,8 @@ public sealed class RawForwardUrlMutationTests
     [Fact]
     public async Task RawForward_EmitsFixedCategorySpanName_WithTransformerOnTag()
     {
-        // The raw-forward endpoint span must use the fixed category name bff.raw_forward; the
-        // specific transformer is carried on the bff.transformation.strategy tag, never baked into
+        // The raw-forward endpoint span must use the fixed category name porta.raw_forward; the
+        // specific transformer is carried on the porta.transformation.strategy tag, never baked into
         // the span name (which would explode trace cardinality per transformer type).
         var stopped = new System.Collections.Concurrent.ConcurrentBag<Activity>();
         using var listener = new ActivityListener

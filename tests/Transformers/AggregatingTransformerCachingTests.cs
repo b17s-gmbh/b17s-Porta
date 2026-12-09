@@ -298,6 +298,33 @@ public sealed class AggregatingTransformerCachingTests
     }
 
     // -----------------------------
+    // Ambient request context
+    // -----------------------------
+
+    [Fact]
+    public async Task CachedLeg_BackendCallSeesTheRequestsAmbientContext()
+    {
+        // HybridCache runs the factory without the caller's ExecutionContext when the token can be
+        // cancelled - which a request's always can. The backend call relies on that context:
+        // IHttpContextAccessor (token exchange, refresh on 401, user claims) and Activity.Current.
+        using var provider = BuildCacheProvider();
+        var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext() };
+        using var parent = new Activity("request").Start();
+
+        var backend = new MockBackendCaller().SetDefaultHandler(_ => new Weather
+        {
+            City = accessor.HttpContext is null ? "context lost" : "context kept",
+            TempC = Activity.Current?.TraceId == parent.TraceId ? 1 : 0,
+        });
+        var namedBackends = TestFixtures.CreateNamedBackends(("Weather", "GET", SharedUrl, BackendAuthPolicies.None));
+
+        var result = await RunAsync<SharedWeatherAggregator, Weather>(namedBackends, backend, provider);
+
+        Assert.Equal("context kept", result.City);
+        Assert.Equal(1, result.TempC);
+    }
+
+    // -----------------------------
     // Stampede protection
     // -----------------------------
 
@@ -436,6 +463,25 @@ public sealed class AggregatingTransformerCachingTests
         Assert.Null(thrown);
     }
 
+    [Fact]
+    public void Startup_LegsOnAnEndpointWithoutNamedBackends_ThrowsAtBuild()
+    {
+        // Mapped with ToGet instead of ToBackends: no leg can find its backend, and every
+        // request would answer 200 with all sections missing.
+        var builder = WebApplication.CreateBuilder();
+        builder.Services.AddHybridCache();
+        using var app = builder.Build();
+
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            app.MapTransformer<StartupSharedAggregator, Weather>()
+                .FromGet("/dash")
+                .ToGet(SharedUrl)
+                .AllowAnonymous()
+                .Build());
+
+        Assert.Contains("declares no backend with that name", ex.Message);
+    }
+
     // -----------------------------
     // Helpers
     // -----------------------------
@@ -556,7 +602,7 @@ public sealed class AggregatingTransformerCachingTests
     {
         protected override void Configure(AggregatorBuilder builder)
             => builder.Backend<Weather>("Weather")
-                .WithBody(_ => GraphQLExtensions.CreateRequest("query { weather { city } }"))
+                .WithGraphQL("query { weather { city } }", dataPath: "weather")
                 .WithGraphQLCache(TimeSpan.FromMinutes(5));
 
         protected override Weather MapResults(AggregatorResults results, TransformerContext context)
@@ -567,7 +613,7 @@ public sealed class AggregatingTransformerCachingTests
     {
         protected override void Configure(AggregatorBuilder builder)
             => builder.Backend<Weather>("Weather")
-                .WithBody(_ => GraphQLExtensions.CreateRequest("query { me { id } }"))
+                .WithGraphQL("query { me { id } }", dataPath: "me")
                 .WithGraphQLCache(TimeSpan.FromSeconds(30)); // user-varying leg, no varyByUser
 
         protected override Weather MapResults(AggregatorResults results, TransformerContext context)

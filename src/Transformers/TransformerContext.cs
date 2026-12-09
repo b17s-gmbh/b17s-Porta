@@ -29,7 +29,8 @@ public sealed class TransformerContext
     public required CancellationToken CancellationToken { get; init; }
 
     /// <summary>
-    /// Route values extracted from the URL pattern.
+    /// Route values extracted from the URL pattern. On a mapped endpoint the names are matched
+    /// case-insensitively, as in ASP.NET Core routing: route <c>{Id}</c> is found under <c>"id"</c>.
     /// </summary>
     public required IReadOnlyDictionary<string, object?> RouteValues { get; init; }
 
@@ -112,4 +113,27 @@ public sealed class TransformerContext
     /// <typeparam name="T">The service type to resolve.</typeparam>
     public T? GetService<T>()
         => HttpContext.RequestServices.GetService<T>();
+}
+
+/// <summary>
+/// Builds the request-value snapshots a <see cref="TransformerContext"/> carries. Route values keep
+/// the case-insensitive matching of ASP.NET Core routing: the names come from the endpoint's own
+/// route template, and a copy with the default (ordinal) comparer made a lookup of <c>"id"</c> miss
+/// route <c>{Id}</c>.
+/// </summary>
+internal static class TransformerContextValues
+{
+    /// <summary>Copies the route values into a case-insensitive dictionary.</summary>
+    public static Dictionary<string, object?> CopyRouteValues(IEnumerable<KeyValuePair<string, object?>> routeValues)
+    {
+        var copy = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, value) in routeValues)
+        {
+            // Assigned, not added: ASP.NET's RouteValueDictionary cannot hold two names differing
+            // only in case, but a replaced one could, and a request must not fail over it.
+            copy[name] = value;
+        }
+
+        return copy;
+    }
 }

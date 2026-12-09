@@ -37,7 +37,7 @@ Call it once; a second call throws.
 
 | Name | What it probes | Default failure status |
 |------|----------------|------------------------|
-| `porta:idp-discovery` | `{authority}/.well-known/openid-configuration` for every distinct authority on `SessionAuthenticationConfiguration` and `ReferenceTokenAuthOptions`, over the network | `Degraded` |
+| `porta:idp-discovery` | `{authority}/.well-known/openid-configuration` for every distinct authority on `SessionAuthenticationConfiguration`, `JwtBearerAuthOptions` and `ReferenceTokenAuthOptions`, over the network | `Degraded` |
 | `porta:store:distributed-cache` | Set/get/remove round-trip on the registered `IDistributedCache` (sessions, refresh locks, revocation, HybridCache L2) | `Unhealthy` |
 | `porta:store:data-protection` | `Protect`/`Unprotect` round-trip on the key ring; plus `CanConnect` on the key database when Porta's EF key store is registered | `Degraded` |
 
@@ -73,7 +73,11 @@ Each `Check*` switch is tri-state:
 - `false` - the check is not registered at all.
 
 Probes carry no credentials, follow no redirects, and record only status code, duration, and
-host+path - never query strings or response bodies.
+host+path - never query strings or response bodies. A failed IdP probe names the exception type
+in the description (`unreachable (HttpRequestException: ConnectionError)`), not its message; the
+exception itself is attached to the check's result (`HealthReportEntry.Exception`), where a
+custom response writer or health-check publisher can see its message. An authority that is not
+an absolute URI is reported by its setting name, not its value.
 
 ## Readiness vs. liveness (Kubernetes)
 
@@ -110,7 +114,8 @@ overall JSON status still says `Degraded` for dashboards and alerting.
 
 - **Security**: expose only the status. The default `MapHealthChecks` response is the bare
   status string; if you add a detailed response writer (per-check data), keep that endpoint
-  off the public edge - descriptions name hosts and implementation types.
+  off the public edge - descriptions name hosts and implementation types, and a writer that
+  serializes `HealthReportEntry.Exception` exposes exception messages.
 - **In-memory cache**: when the resolved `IDistributedCache` is the in-memory
   `MemoryDistributedCache`, the check reports Healthy without probing (an in-process
   dictionary can't fail) and logs a one-time warning - sessions are then NOT shared across

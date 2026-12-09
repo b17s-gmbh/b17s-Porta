@@ -57,8 +57,11 @@ internal sealed class ChallengeDispatchHandler(
         if (HttpMethods.IsHead(Request.Method))
             return;
 
-        var loginPath = challenge.LoginPath ?? registry.GetLoginPath() ?? "/bff/login";
-        var login = Request.PathBase.Add(new PathString(loginPath)).Value;
+        // Several login endpoints without Challenge.LoginPath are ambiguous: the body then carries
+        // no login link, instead of the request failing while the 401 is being written.
+        var loginPath = challenge.LoginPath
+            ?? (registry.TryGetLoginPath(out var registered) ? registered ?? "/bff/login" : null);
+        var login = loginPath is null ? null : Request.PathBase.Add(new PathString(loginPath)).Value;
         await JsonSerializer.SerializeAsync(Response.Body, new
         {
             type = "urn:porta:session-expired",

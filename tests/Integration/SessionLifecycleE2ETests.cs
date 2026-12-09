@@ -3,9 +3,13 @@ using System.Net.Http.Json;
 using System.Net.Mime;
 using System.Security.Claims;
 
+using b17s.Porta.Auth.Sessions;
+
+using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
 namespace b17s.Porta.Tests.Integration;
@@ -61,6 +65,44 @@ public sealed class SessionLifecycleE2ETests
         var jwt = new JwtSecurityTokenHandler().ReadJwtToken(AssertBearer(recorded.Authorization));
         Assert.Contains("api", jwt.Audiences);
         Assert.Equal("user-1", jwt.Claims.First(c => c.Type == "sub").Value);
+    }
+
+    [Fact]
+    public async Task Refresh_RequestsTheScopeTheSessionWasSignedInWith_NotTheConfiguredOne()
+    {
+        // A refresh may not ask for more than was granted (RFC 6749 §6). A session signed in with
+        // a narrower scope than the configuration names today - a scope was added since, or a
+        // handler narrowed the request - must refresh with the scope it was granted, or a strict
+        // IdP refuses every one of its refreshes with invalid_scope.
+        using var idp = new FakeIdp { InitialAccessTokenExpiresInSeconds = 1 };
+        using var backend = new FakeBackend(BackendBase);
+        backend.MapGet("/data", WriteOk);
+
+        using var bff = await new PortaTestHost()
+            .WithFakeIdp(idp)
+            .WithBackend(backend)
+            .WithAuthorization()
+            .ConfigureServices(services => services.Configure<Microsoft.AspNetCore.Authentication.OpenIdConnect.OpenIdConnectOptions>(
+                Microsoft.AspNetCore.Authentication.OpenIdConnect.OpenIdConnectDefaults.AuthenticationScheme,
+                options => options.Events.OnRedirectToIdentityProvider = context =>
+                {
+                    context.ProtocolMessage.Scope = "openid profile";
+                    return Task.CompletedTask;
+                }))
+            .MapEndpoints(endpoints => endpoints
+                .MapPassThrough<BackendPayload>()
+                .FromGet("/api/data")
+                .ToBackend("GET", $"{BackendBase}/data")
+                .WithBackendAuth(BackendAuthPolicies.BearerToken)
+                .RequireAuth()
+                .Build())
+            .StartAsync();
+
+        var client = await bff.LoginAsync(idp, TestContext.Current.CancellationToken);
+        (await client.GetAsync("/api/data", TestContext.Current.CancellationToken)).EnsureSuccessStatusCode();
+
+        Assert.Equal(1, idp.RefreshGrantCount);
+        Assert.Equal("openid profile", idp.LastRefreshGrantScope);
     }
 
     [Fact]
@@ -128,6 +170,141 @@ public sealed class SessionLifecycleE2ETests
     }
 
     [Fact]
+    public async Task CookieOfATerminatedSession_StaysDead_WhenTheUserSignsInAgainInTheSameIdpSession()
+    {
+        // The IdP hands out the same sid for every sign-in within one SSO session. A cookie that
+        // was copied before the session was ended must not come back to life with the next
+        // sign-in - not for the copy, and not because the browser still sends the old cookie
+        // while signing in.
+        using var idp = new FakeIdp();
+        using var bff = await new PortaTestHost()
+            .WithFakeIdp(idp)
+            .WithBackChannelLogout()
+            .MapEndpoints(MapWhoAmI)
+            .StartAsync();
+        var ct = TestContext.Current.CancellationToken;
+
+        var identity = MakeIdentity(sub: "user-1", email: "user@example.com", isAdmin: false);
+        identity.AddClaim(new Claim("sid", "idp-session-1"));
+        idp.NextUserIdentity = identity;
+
+        var firstLogin = await bff.LoginAsync(idp, ct);
+        Assert.Equal(HttpStatusCode.OK, (await firstLogin.GetAsync("/api/whoami", ct)).StatusCode);
+        var cookiesOfFirstLogin = firstLogin.DefaultRequestHeaders.GetValues("Cookie").ToList();
+
+        // Ended out-of-band: the browser keeps its cookie.
+        await BackChannelLogoutAsync(bff, idp, sid: "idp-session-1");
+        Assert.Equal(HttpStatusCode.Unauthorized, (await firstLogin.GetAsync("/api/whoami", ct)).StatusCode);
+
+        var secondLogin = await bff.LoginAsync(idp, ct, browserCookies: cookiesOfFirstLogin);
+
+        Assert.Equal(HttpStatusCode.OK, (await secondLogin.GetAsync("/api/whoami", ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await firstLogin.GetAsync("/api/whoami", ct)).StatusCode);
+
+        // The second sign-in is still reachable by the session id.
+        await BackChannelLogoutAsync(bff, idp, sid: "idp-session-1");
+        Assert.Equal(HttpStatusCode.Unauthorized, (await secondLogin.GetAsync("/api/whoami", ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task SignIn_WithAnotherSessionsCookieInTheBrowser_DoesNotHandThatCookieTheNewSession()
+    {
+        // Session fixation: the attacker signs in, plants their own auth cookie in the victim's
+        // browser (a sibling subdomain can set it) and sends the victim through the login. The
+        // cookie handler would write the victim's ticket under the key that cookie names - the
+        // key the attacker still holds.
+        using var idp = new FakeIdp();
+        using var bff = await new PortaTestHost()
+            .WithFakeIdp(idp)
+            .MapEndpoints(MapWhoAmI)
+            .StartAsync();
+        var ct = TestContext.Current.CancellationToken;
+
+        idp.NextUserIdentity = MakeIdentity(sub: "attacker", email: "attacker@example.com", isAdmin: false);
+        var attacker = await bff.LoginAsync(idp, ct);
+        Assert.Equal("attacker", (await attacker.GetFromJsonAsync<WhoAmI>("/api/whoami", ct))!.Sub);
+        var plantedCookies = attacker.DefaultRequestHeaders.GetValues("Cookie").ToList();
+
+        idp.NextUserIdentity = MakeIdentity(sub: "victim", email: "victim@example.com", isAdmin: false);
+        var victim = await bff.LoginAsync(idp, ct, browserCookies: plantedCookies);
+
+        Assert.Equal("victim", (await victim.GetFromJsonAsync<WhoAmI>("/api/whoami", ct))!.Sub);
+        Assert.NotEqual(plantedCookies, victim.DefaultRequestHeaders.GetValues("Cookie").ToList());
+
+        // The planted cookie resolves to nothing: not to the victim, and no longer to the attacker.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await attacker.GetAsync("/api/whoami", ct)).StatusCode);
+    }
+
+    private sealed class InMemoryTicketStore : ITicketStore
+    {
+        public System.Collections.Concurrent.ConcurrentDictionary<string, Microsoft.AspNetCore.Authentication.AuthenticationTicket> Tickets { get; } = new();
+
+        public Task<string> StoreAsync(Microsoft.AspNetCore.Authentication.AuthenticationTicket ticket)
+        {
+            var key = Guid.NewGuid().ToString("N");
+            Tickets[key] = ticket;
+            return Task.FromResult(key);
+        }
+
+        public Task RenewAsync(string key, Microsoft.AspNetCore.Authentication.AuthenticationTicket ticket)
+        {
+            Tickets[key] = ticket;
+            return Task.CompletedTask;
+        }
+
+        public Task<Microsoft.AspNetCore.Authentication.AuthenticationTicket?> RetrieveAsync(string key) =>
+            Task.FromResult(Tickets.GetValueOrDefault(key));
+
+        public Task RemoveAsync(string key)
+        {
+            Tickets.TryRemove(key, out _);
+            return Task.CompletedTask;
+        }
+    }
+
+    private static Task<IHost> StartRefreshingBffAsync(FakeIdp idp, FakeBackend backend, bool backChannelLogout = false)
+    {
+        var host = new PortaTestHost()
+            .WithFakeIdp(idp)
+            .WithBackend(backend)
+            .WithAuthorization()
+            .MapEndpoints(endpoints =>
+            {
+                MapWhoAmI(endpoints);
+                endpoints
+                    .MapPassThrough<BackendPayload>()
+                    .FromGet("/api/data")
+                    .ToBackend("GET", $"{BackendBase}/data")
+                    .WithBackendAuth(BackendAuthPolicies.BearerToken)
+                    .RequireAuth()
+                    .Build();
+            });
+        return (backChannelLogout ? host.WithBackChannelLogout() : host).StartAsync();
+    }
+
+    private static void ForceSlidingRenewal(IServiceCollection services) =>
+        services.PostConfigure<CookieAuthenticationOptions>(CookieAuthenticationDefaults.AuthenticationScheme, options =>
+        {
+            options.SlidingExpiration = true;
+            options.Events.OnCheckSlidingExpiration = context =>
+            {
+                context.ShouldRenew = true;
+                return Task.CompletedTask;
+            };
+        });
+
+    private static bool IsAuthCookie(string setCookie) => setCookie.StartsWith("__Porta=", StringComparison.Ordinal);
+
+    private static async Task BackChannelLogoutAsync(IHost bff, FakeIdp idp, string sid)
+    {
+        var form = new FormUrlEncodedContent(
+            [new KeyValuePair<string, string>("logout_token", idp.CreateBackChannelLogoutToken(sub: "user-1", sid: sid))]);
+        var response = await bff.CreateAuthenticatedClient()
+            .PostAsync("/bff/backchannel-logout", form, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [Fact]
     public async Task SessionAdmin_ListSessions_RequiresPolicyAuth()
     {
         // GET /bff/admin/sessions enforces the admin policy: anonymous = 401, authenticated-but-not-
@@ -192,6 +369,30 @@ public sealed class SessionLifecycleE2ETests
         Assert.Equal(
             HttpStatusCode.Unauthorized,
             (await admin.GetAsync("/api/whoami", TestContext.Current.CancellationToken)).StatusCode);
+    }
+
+    [Fact]
+    public async Task SessionAdmin_Delete_FromAnOidcSession_RequiresAntiforgeryByDefault()
+    {
+        // The cookie handler hands back the principal as the OIDC handler built it; its identity
+        // is not of type "Cookies". The antiforgery gate used to look only at that type, so the
+        // default-on protection never applied to the one caller it exists for.
+        using var idp = new FakeIdp();
+        using var bff = await new PortaTestHost()
+            .WithFakeIdp(idp)
+            .WithSessionAdmin("SessionAdmin")
+            .StartAsync();
+
+        idp.NextUserIdentity = MakeIdentity(sub: "admin-1", email: "admin@example.com", isAdmin: true);
+        var admin = await bff.LoginAsync(idp, TestContext.Current.CancellationToken);
+
+        var delete = await admin.DeleteAsync(
+            "/bff/admin/sessions?email=admin@example.com", TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.Forbidden, delete.StatusCode);
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await admin.GetAsync("/bff/admin/sessions?email=admin@example.com", TestContext.Current.CancellationToken)).StatusCode);
     }
 
     [Fact]

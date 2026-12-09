@@ -28,7 +28,7 @@ public static class ReferenceTokenServiceExtensions
     /// <param name="configureHttpClient">Optional action to configure the HttpClient.</param>
     /// <param name="configureResilience">Optional action to configure resilience policies.</param>
     /// <returns>The service collection for chaining.</returns>
-    public static IServiceCollection AddReferenceTokenService(
+    public static IServiceCollection AddPortaReferenceTokenService(
         this IServiceCollection services,
         Action<ReferenceTokenAuthOptions>? configureOptions = null,
         Action<HttpClient>? configureHttpClient = null,
@@ -63,6 +63,7 @@ public static class ReferenceTokenServiceExtensions
 
                 configureHttpClient?.Invoke(client);
             })
+            .ConfigurePrimaryHttpMessageHandler(AuthenticationServiceExtensions.CreateIdpHandler)
             .AddStandardResilienceHandler(options =>
             {
                 // Configure default resilience options
@@ -74,7 +75,7 @@ public static class ReferenceTokenServiceExtensions
                 configureResilience?.Invoke(options);
             });
 
-        // TryAdd so combining this with AddReferenceTokenAuthentication (which also
+        // TryAdd so combining this with AddPortaReferenceTokenAuthentication (which also
         // registers IReferenceTokenService) does not stack a duplicate descriptor.
         services.TryAddSingleton<IReferenceTokenService, ReferenceTokenService>();
 
@@ -87,13 +88,13 @@ public static class ReferenceTokenServiceExtensions
     /// <param name="services">The service collection.</param>
     /// <param name="configuration">The configuration section containing ReferenceTokenAuthOptions.</param>
     /// <returns>The service collection for chaining.</returns>
-    public static IServiceCollection AddReferenceTokenService(
+    public static IServiceCollection AddPortaReferenceTokenService(
         this IServiceCollection services,
         IConfiguration configuration)
     {
         services.Configure<ReferenceTokenAuthOptions>(configuration);
 
-        return services.AddReferenceTokenService();
+        return services.AddPortaReferenceTokenService();
     }
 
     /// <summary>
@@ -103,18 +104,42 @@ public static class ReferenceTokenServiceExtensions
     /// <param name="configuration">The root configuration.</param>
     /// <param name="sectionName">The name of the configuration section.</param>
     /// <returns>The service collection for chaining.</returns>
-    public static IServiceCollection AddReferenceTokenService(
+    public static IServiceCollection AddPortaReferenceTokenService(
         this IServiceCollection services,
         IConfiguration configuration,
         string sectionName)
     {
         services.Configure<ReferenceTokenAuthOptions>(configuration.GetSection(sectionName));
 
-        return services.AddReferenceTokenService();
+        return services.AddPortaReferenceTokenService();
     }
 
+    /// <inheritdoc cref="AddPortaReferenceTokenService(IServiceCollection, Action{ReferenceTokenAuthOptions}?, Action{HttpClient}?, Action{HttpStandardResilienceOptions}?)"/>
+    [Obsolete("Use AddPortaReferenceTokenService instead. This alias will be removed in 1.0.")]
+    public static IServiceCollection AddReferenceTokenService(
+        this IServiceCollection services,
+        Action<ReferenceTokenAuthOptions>? configureOptions = null,
+        Action<HttpClient>? configureHttpClient = null,
+        Action<HttpStandardResilienceOptions>? configureResilience = null)
+        => services.AddPortaReferenceTokenService(configureOptions, configureHttpClient, configureResilience);
+
+    /// <inheritdoc cref="AddPortaReferenceTokenService(IServiceCollection, IConfiguration)"/>
+    [Obsolete("Use AddPortaReferenceTokenService instead. This alias will be removed in 1.0.")]
+    public static IServiceCollection AddReferenceTokenService(
+        this IServiceCollection services,
+        IConfiguration configuration)
+        => services.AddPortaReferenceTokenService(configuration);
+
+    /// <inheritdoc cref="AddPortaReferenceTokenService(IServiceCollection, IConfiguration, string)"/>
+    [Obsolete("Use AddPortaReferenceTokenService instead. This alias will be removed in 1.0.")]
+    public static IServiceCollection AddReferenceTokenService(
+        this IServiceCollection services,
+        IConfiguration configuration,
+        string sectionName)
+        => services.AddPortaReferenceTokenService(configuration, sectionName);
+
     /// <summary>
-    /// Marker registration recording that <see cref="AddReferenceTokenService(IServiceCollection, Action{ReferenceTokenAuthOptions}?, Action{HttpClient}?, Action{HttpStandardResilienceOptions}?)"/>
+    /// Marker registration recording that <see cref="AddPortaReferenceTokenService(IServiceCollection, Action{ReferenceTokenAuthOptions}?, Action{HttpClient}?, Action{HttpStandardResilienceOptions}?)"/>
     /// has already run, so repeated calls skip the duplicating registrations.
     /// </summary>
     private sealed class ReferenceTokenServiceMarker;

@@ -15,75 +15,90 @@ internal sealed class SessionTokenStorage(
 {
     private readonly IDataProtector? _protector = dataProtectionProvider?.CreateProtector("Porta.SessionTokens.v1");
 
+    // ISession loads lazily, and the first Get/Set/Remove on an unloaded session does it
+    // synchronously - a blocking distributed-cache round trip on a thread-pool thread for every
+    // request that touches the token cache. Loading explicitly keeps it asynchronous; LoadAsync
+    // is a no-op once the session is loaded. A request aborted during the load is not a storage
+    // failure: the catch blocks below let that cancellation through, where reading it as "nothing
+    // stored" would send the caller off to fetch a token for a request nobody waits for.
+    private static Task LoadAsync(HttpContext context) => context.Session.LoadAsync(context.RequestAborted);
+
+    // Removing tokens is cleanup - logout, a refresh, a terminated session - that must happen
+    // whether or not the client is still waiting for the answer.
+    private static Task LoadForRemovalAsync(HttpContext context) => context.Session.LoadAsync(CancellationToken.None);
+
     /// <inheritdoc/>
-    public Task<string?> GetTokenAsync(HttpContext context, string key)
+    public async Task<string?> GetTokenAsync(HttpContext context, string key)
     {
         try
         {
+            await LoadAsync(context);
             var storedValue = context.Session.GetString(key);
             if (string.IsNullOrEmpty(storedValue))
-                return Task.FromResult<string?>(null);
+                return null;
 
             if (_protector != null)
             {
                 try
                 {
-                    return Task.FromResult<string?>(_protector.Unprotect(storedValue));
+                    return _protector.Unprotect(storedValue);
                 }
                 catch (Exception ex)
                 {
                     logger.DecryptionFailed(key, ex);
-                    return Task.FromResult<string?>(null);
+                    return null;
                 }
             }
 
-            return Task.FromResult<string?>(storedValue);
+            return storedValue;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ex.IsCanceledBy(context.RequestAborted))
         {
             logger.StorageError("get", key, ex);
-            return Task.FromResult<string?>(null);
+            return null;
         }
     }
 
     /// <inheritdoc/>
-    public Task<bool> SetTokenAsync(HttpContext context, string key, string value)
+    public async Task<bool> SetTokenAsync(HttpContext context, string key, string value)
     {
         try
         {
             var storedValue = _protector != null ? _protector.Protect(value) : value;
+            await LoadAsync(context);
             context.Session.SetString(key, storedValue);
-            return Task.FromResult(true);
+            return true;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ex.IsCanceledBy(context.RequestAborted))
         {
             logger.StorageError("set", key, ex);
-            return Task.FromResult(false);
+            return false;
         }
     }
 
     /// <inheritdoc/>
-    public Task RemoveTokenAsync(HttpContext context, string key)
+    public async Task RemoveTokenAsync(HttpContext context, string key)
     {
         try
         {
+            await LoadForRemovalAsync(context);
             context.Session.Remove(key);
         }
         catch (Exception ex)
         {
             logger.StorageError("remove", key, ex);
         }
-        return Task.CompletedTask;
     }
 
     /// <inheritdoc/>
-    public Task<T?> GetObjectAsync<T>(HttpContext context, string key) where T : class
+    public async Task<T?> GetObjectAsync<T>(HttpContext context, string key) where T : class
     {
         try
         {
+            await LoadAsync(context);
             var storedValue = context.Session.GetString(key);
             if (string.IsNullOrEmpty(storedValue))
-                return Task.FromResult<T?>(null);
+                return null;
 
             string json;
             if (_protector != null)
@@ -95,7 +110,7 @@ internal sealed class SessionTokenStorage(
                 catch (Exception ex)
                 {
                     logger.DecryptionFailed(key, ex);
-                    return Task.FromResult<T?>(null);
+                    return null;
                 }
             }
             else
@@ -103,29 +118,30 @@ internal sealed class SessionTokenStorage(
                 json = storedValue;
             }
 
-            return Task.FromResult(JsonSerializer.Deserialize<T>(json));
+            return JsonSerializer.Deserialize<T>(json);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ex.IsCanceledBy(context.RequestAborted))
         {
             logger.StorageError("get object", key, ex);
-            return Task.FromResult<T?>(null);
+            return null;
         }
     }
 
     /// <inheritdoc/>
-    public Task<bool> SetObjectAsync<T>(HttpContext context, string key, T value) where T : class
+    public async Task<bool> SetObjectAsync<T>(HttpContext context, string key, T value) where T : class
     {
         try
         {
             var json = JsonSerializer.Serialize(value);
             var storedValue = _protector != null ? _protector.Protect(json) : json;
+            await LoadAsync(context);
             context.Session.SetString(key, storedValue);
-            return Task.FromResult(true);
+            return true;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ex.IsCanceledBy(context.RequestAborted))
         {
             logger.StorageError("set object", key, ex);
-            return Task.FromResult(false);
+            return false;
         }
     }
 
@@ -134,17 +150,18 @@ internal sealed class SessionTokenStorage(
         => RemoveTokenAsync(context, key);
 
     /// <inheritdoc/>
-    public Task<bool> ClearAllAsync(HttpContext context)
+    public async Task<bool> ClearAllAsync(HttpContext context)
     {
         try
         {
+            await LoadForRemovalAsync(context);
             context.Session.Clear();
-            return Task.FromResult(true);
+            return true;
         }
         catch (Exception ex)
         {
             logger.StorageError("clear", "all", ex);
-            return Task.FromResult(false);
+            return false;
         }
     }
 }

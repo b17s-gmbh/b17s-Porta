@@ -45,9 +45,9 @@ The demo's **Check health** button surfaces Porta's `distributed-cache` probe ag
 
 ## Prerequisites
 
-- **.NET 10 SDK** (the repo targets `net10.0`).
+- **.NET 11 SDK** (the demo targets `net10.0`; the library it references is built for `net10.0` and `net11.0`, which needs the newer SDK).
 - **A container runtime** — Docker Desktop or Podman. Aspire uses it to run Keycloak, Zitadel,
-  Postgres, and Valkey. *(There is no workload to install; Aspire 13 is purely NuGet-based.)*
+  Postgres, and Valkey. *(There is no workload to install; Aspire 17 is purely NuGet-based.)*
 - For the E2E tests: nothing extra — Playwright downloads its Chromium build automatically.
 
 ## Run it
@@ -67,10 +67,10 @@ so give it a minute. Once everything is green:
 
 | URL | What |
 |---|---|
-| `http://127.0.0.1:5101` | BFF landing page (Keycloak) — click **Log in** |
-| `http://127.0.0.1:5102` | BFF landing page (Zitadel) — click **Log in** |
-| `http://127.0.0.1:8080` | Keycloak admin console (`admin` / `admin`) |
-| `http://127.0.0.1:8081` | Zitadel console |
+| `http://127.0.0.1:51101` | BFF landing page (Keycloak) — click **Log in** |
+| `http://127.0.0.1:51102` | BFF landing page (Zitadel) — click **Log in** |
+| `http://127.0.0.1:58080` | Keycloak admin console (`admin` / `admin`) |
+| `http://127.0.0.1:58081` | Zitadel console |
 
 ### Seeded credentials
 
@@ -108,17 +108,17 @@ drive real browser logins:
 
 **Keycloak** is fully declarative: [`Demo.AppHost/keycloak/realms/porta-demo-realm.json`](Demo.AppHost/keycloak/realms/porta-demo-realm.json)
 is imported on startup via `WithRealmImport(...)`. It defines the `porta-bff` confidential client
-(secret `porta-bff-secret`, redirect URI `http://127.0.0.1:5101/signin-oidc`) and the `demo` user.
+(secret `porta-bff-secret`, redirect URI `http://127.0.0.1:51101/signin-oidc`) and the `demo` user.
 
 **Zitadel** has no realm-import equivalent, so it is provisioned at runtime:
 
 1. The AppHost seeds a machine **service account** via `ZITADEL_FIRSTINSTANCE_*` and tells Zitadel
    to write its JSON key to a bind-mounted folder (`demo/.zitadel`, git-ignored).
 2. `Demo.ZitadelProvisioner` waits for that key + Zitadel health, authenticates with the
-   JWT-profile grant, creates a project + OIDC web app (redirect `http://127.0.0.1:5102/signin-oidc`),
+   JWT-profile grant, creates a project + OIDC web app (redirect `http://127.0.0.1:51102/signin-oidc`),
    and writes the generated client id/secret to `demo/.zitadel/bff-zitadel-client.json`.
 3. `bff-zitadel` `WaitForCompletion`s the provisioner and layers that file over its configuration,
-   so its `OidcAuth` section is complete before Porta binds it.
+   so its `SessionAuthentication` section is complete before Porta binds it.
 
 Each run wipes `demo/.zitadel` and starts Zitadel fresh, so provisioning is deterministic. To
 reset everything, just stop and re-run the AppHost.

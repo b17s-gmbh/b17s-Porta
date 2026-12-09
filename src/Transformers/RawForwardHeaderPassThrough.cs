@@ -4,7 +4,8 @@ namespace b17s.Porta.Transformers;
 /// Configures which sensitive headers are allowed to be forwarded to backends in raw-forward
 /// mode, and to which backend hosts. Headers not on the allow-list (Cookie, Authorization,
 /// the standard Forwarded header, and the X-Forwarded-* family) are stripped before the request
-/// is sent. The forwarding-metadata headers (Forwarded, X-Forwarded-*) are additionally relayed
+/// is sent; every other client header is forwarded unless it is named in
+/// <see cref="StrippedClientHeaders"/>. The forwarding-metadata headers (Forwarded, X-Forwarded-*) are additionally relayed
 /// when the inbound connection comes from a proxy listed in <see cref="TrustedForwardingProxies"/>.
 /// Symmetrically, sensitive backend response headers (Set-Cookie, Strict-Transport-Security,
 /// Content-Security-Policy, Server, X-Powered-By) are stripped on the way back to the client
@@ -25,6 +26,21 @@ public sealed class RawForwardHeaderPassThrough
     /// host is in this set.
     /// </summary>
     public HashSet<string> AllowedDestinationHosts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Client request header names that are never forwarded to the backend, whatever the client
+    /// sends. Case-insensitive; <c>_</c> and <c>-</c> are treated as the same character, because
+    /// CGI-style backends read <c>X_Tenant_Id</c> and <c>X-Tenant-Id</c> as one header.
+    /// <para>
+    /// Client headers outside the default-strip list are forwarded as they arrive, so a header
+    /// the backend trusts as coming from the BFF (a tenant id, a user id, an internal routing
+    /// hint) must be listed here: otherwise the caller can supply it whenever the endpoint's
+    /// transformer does not set it. A value the transformer sets in <c>ModifyRequest</c> is not
+    /// affected. Takes precedence over <see cref="AllowedHeaders"/> and
+    /// <see cref="TrustedForwardingProxies"/>.
+    /// </para>
+    /// </summary>
+    public HashSet<string> StrippedClientHeaders { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Backend response header names that should be forwarded to the client despite the

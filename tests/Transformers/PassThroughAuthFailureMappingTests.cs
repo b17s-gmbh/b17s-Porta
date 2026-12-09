@@ -91,6 +91,11 @@ public sealed class PassThroughAuthFailureMappingTests
     private sealed class ThrowingAuthHandler(string policy) : IBackendAuthHandler
     {
         public string PolicyName { get; } = policy;
+
+        // Stands for a handler presenting a credential of the BFF itself, so it may sit on an
+        // anonymous endpoint and target a host outside TrustedHosts.
+        public bool UsesUserIdentity => false;
+
         public Task ApplyAuthAsync(HttpRequestMessage request, BackendAuthContext context)
             => throw new InvalidOperationException("token endpoint exploded");
     }

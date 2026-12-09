@@ -88,7 +88,7 @@ builder.Services.AddPortaAuthentication(builder.Configuration);
 
 Other backends work the same way (`PersistKeysToAzureBlobStorage`, `PersistKeysToFileSystem(new DirectoryInfo("/mnt/keys"))`, etc.).
 
-If no `AddPortaDataProtection*` helper is called, the library logs a warning at startup (event id `14501`). If persistence is configured but no `protectKeys` action is supplied (and no acknowledgement is registered), `AddPortaAuthentication` throws on startup in non-Development environments (event id `14503`); in Development it warns instead (event id `14502`).
+The startup check looks at the effective Data Protection configuration, so it makes no difference whether you use the `AddPortaDataProtection*` helpers or the framework's own builder (`services.AddDataProtection().PersistKeysTo…().ProtectKeysWith…()`). If no key store is configured either way, the library logs a warning at startup (event id `14501`). If a key store is configured but no key encryptor is registered (and no acknowledgement either), `AddPortaAuthentication` throws on startup in non-Development environments (event id `14503`); in Development it warns instead (event id `14502`).
 
 #### Dev / single-box exception
 
@@ -121,7 +121,7 @@ The `SessionAuthentication:DataProtection:ApplicationName` setting is the Data P
 }
 ```
 
-When left empty (the default), `ApplicationName` is derived at startup from the host's entry-assembly name plus `/Porta` (e.g. `MyApp.Api/Porta`), so two different apps don't accidentally share a key ring. Set it explicitly to pin a stable discriminator across deployments - or to *deliberately* share one key ring between apps that should decrypt each other's tickets. Two unrelated BFFs that you want isolated must not be given the same explicit `ApplicationName` against the same key store.
+When left empty (the default), an application name the app set itself (`AddDataProtection().SetApplicationName(...)`) is used. Without one, `ApplicationName` is derived at startup from the host's entry-assembly name plus `/Porta` (e.g. `MyApp.Api/Porta`), so two different apps don't accidentally share a key ring. Set it explicitly to pin a stable discriminator across deployments - or to *deliberately* share one key ring between apps that should decrypt each other's tickets. Two unrelated BFFs that you want isolated must not be given the same explicit `ApplicationName` against the same key store.
 
 ## Why sticky sessions are not required
 
@@ -253,15 +253,15 @@ app.Run();
 }
 ```
 
-`SessionKeys.Prefix` should be unique per BFF instance group when multiple BFFs share Redis (otherwise their session keys collide). Inside a single replica set, all replicas use the same prefix.
+`SessionKeys.Prefix` must be unique per BFF when several BFFs share Redis. It namespaces every session entry - tickets, session records, the per-user indexes and the per-user token refresh lock - and without it two BFFs behind the same IdP overwrite each other's tickets, because they both key them by the IdP's `sid`, and hold up each other's token refreshes for the same user. Inside a single replica set, all replicas use the same prefix.
 
-`Cookie.SameSite` should be `Lax` for the OIDC redirect-back flow to set cookies. Browsers only send `Strict` cookies on same-site navigations, so with `Strict` (the library default) a callback redirect arriving from a cross-site IdP never carries the correlation cookie and sign-in fails; a same-site IdP works fine with `Strict`, which is why it remains the default.
+`Cookie.SameSite` should be `Lax` (the default) when the IdP is on a different site. Browsers only send `Strict` cookies on same-site navigations, so with `Strict` the redirect chain coming back from a cross-site IdP reaches the application without the session cookie the callback just set, and the user looks signed out on the landing request. A same-site IdP works with `Strict`. This setting does not govern the OIDC correlation and nonce cookies - those are issued by the framework handler with its own cookie settings.
 
 ## Failure modes - what each missing piece looks like
 
 | Symptom | Likely cause |
 |---|---|
-| Sign-in fails with `Correlation failed` after IdP callback | Replica B can't decrypt the correlation cookie set by replica A → DP keys not shared. |
+| *Every* sign-in fails after the IdP callback (`reason` = `invalid_callback` on `porta.auth.signin_failures`) | Replica B can't unprotect the OIDC state issued by replica A → DP keys not shared. Occasional `correlation_failed` is normal browser behavior instead - see [sign-in failures](oidc.md#sign-in-failures). |
 | Auth cookie present but user appears logged out on every other request | Ticket store is per-instance → no shared `IDistributedCache`. |
 | `Failed to decrypt auth ticket ... (data protection key rotation?)` warnings | DP keys rotated while old keys not in shared store, or replicas have divergent key rings. |
 | Sporadic `invalid_grant` on token refresh | Strict-rotation IdP + in-process refresh lock on a multi-replica deployment. The default auto-pick installs `DistributedCacheRefreshLock` when a distributed cache is registered; if you're seeing this anyway, check whether something is registering `RefreshLockRegistry` explicitly. See [Refresh-token race](#refresh-token-race-across-replicas). |
@@ -283,7 +283,7 @@ If you see `14500` or `14501` in production logs, your deployment is not HA-safe
 
 ## Rolling deploys and key rotation
 
-`KeyLifetimeDays` (default 90) controls when DP generates a new key. Rotation is automatic and old keys remain in the store until they expire - a rolling deploy where some replicas have v1 and others have v2 of the keyring is fine as long as both versions are still in shared storage. Don't truncate the `DataProtectionKeys` table or delete the Redis hash; you'll invalidate every active session.
+`KeyLifetimeDays` controls when DP generates a new key. Left unset, the app's own `SetDefaultKeyLifetime(...)` applies, or the Data Protection default of 90 days. Rotation is automatic and old keys remain in the store until they expire - a rolling deploy where some replicas have v1 and others have v2 of the keyring is fine as long as both versions are still in shared storage. Don't truncate the `DataProtectionKeys` table or delete the Redis hash; you'll invalidate every active session.
 
 When you rotate `DataProtection.ApplicationName`, you invalidate every active session (which is the point - that's the documented reset switch).
 

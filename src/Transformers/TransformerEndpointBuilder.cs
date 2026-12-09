@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 
 using b17s.Porta.Auth.Providers;
+using b17s.Porta.Auth.Tokens;
 using b17s.Porta.Configuration;
 using b17s.Porta.Extensions;
 using b17s.Porta.Telemetry;
@@ -34,6 +35,7 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
     private string? _tokenExchangeAudience;
     private bool _enableRetries;
     private int _maxRetryAttempts = 3;
+    private bool _retryNonIdempotent;
     private ContentType? _backendRequestContentType;
     private readonly NamedBackendEndpoints _namedBackends = new();
     private readonly IEndpointRouteBuilder _endpoints;
@@ -42,6 +44,12 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
     private Func<HttpContext, bool>? _whenPredicate;
     private HashSet<string>? _forwardedRequestHeaders;
     private HashSet<string>? _forwardedHeaderDestinationHosts;
+    // Null: every inbound query parameter is forwarded to the single backend (the default).
+    // Non-null: only the listed names are; an empty set forwards none.
+    private HashSet<string>? _forwardedQueryParameters;
+    // Set by MapPassThrough's ToGraphQL(url, query, dataPath, ...); handed to the synthetic
+    // pass-through transformer on the transformer context.
+    private PassThroughGraphQLOperation? _passThroughGraphQL;
 
     private protected TransformerEndpointBuilderBase(IEndpointRouteBuilder endpoints, IServiceProvider services)
     {
@@ -137,12 +145,23 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
     /// Configures the backend as a GraphQL endpoint.
     /// Sets POST method automatically.
     /// </summary>
+    /// <remarks>
+    /// This only records where the GraphQL backend is. The transformer sends the operation itself,
+    /// through <c>context.BackendCaller.CallGraphQLAsync</c> with the <c>BackendRequest</c> found
+    /// in <c>context.Properties["BackendRequest"]</c>.
+    /// </remarks>
     public TBuilder ToGraphQL(string url)
     {
         _backendMethod = "POST";
         _backendUrl = url;
         return Self;
     }
+
+    // MapPassThrough has no transformer class that could send the operation, so its builder
+    // declares it here and BackendForwardingTransformer makes the CallGraphQLAsync call. Null
+    // clears it (a later To* call replaced the GraphQL backend).
+    internal void SetPassThroughGraphQL(PassThroughGraphQLOperation? operation)
+        => _passThroughGraphQL = operation;
 
     /// <summary>Uses token exchange to get a backend-specific token.</summary>
     /// <param name="audience">Target audience for the exchanged token. Must be non-empty.</param>
@@ -163,17 +182,24 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
 
     /// <summary>
     /// Enables automatic retries for transient backend failures (5xx, connection errors, timeouts)
-    /// with exponential backoff. Retries are disabled by default.
+    /// with exponential backoff. Retries are disabled by default. Only idempotent backend methods
+    /// (GET, HEAD, OPTIONS, PUT, DELETE) are retried unless <paramref name="retryNonIdempotent"/> is set.
     /// </summary>
     /// <param name="maxAttempts">
     /// Number of retry attempts for this endpoint. Capped by the app-wide
     /// <see cref="Configuration.PortaCoreOptions.MaxRetryAttempts"/> ceiling, so the effective count
     /// is <c>min(maxAttempts, ceiling)</c>; raise the ceiling to allow more.
     /// </param>
-    public TBuilder WithRetries(int maxAttempts = 3)
+    /// <param name="retryNonIdempotent">
+    /// Also retry <c>POST</c> and <c>PATCH</c>. Off by default: a retry after a timeout or a 5xx
+    /// may repeat a write the backend already performed. Turn it on only where the backend
+    /// deduplicates (idempotency key) or the operation is repeatable.
+    /// </param>
+    public TBuilder WithRetries(int maxAttempts = 3, bool retryNonIdempotent = false)
     {
         _enableRetries = true;
         _maxRetryAttempts = maxAttempts;
+        _retryNonIdempotent = retryNonIdempotent;
         return Self;
     }
 
@@ -237,6 +263,53 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
             }
         }
 
+        return Self;
+    }
+
+    /// <summary>
+    /// Restricts which query parameters of the incoming request are forwarded to the backend
+    /// configured with <c>ToBackend/ToGet/.../ToAny/ToGraphQL</c>. By default the whole inbound
+    /// query string is appended to that backend's URL (parameters whose name the backend URL
+    /// already fixes are dropped); after this call only the listed names are. Names are matched
+    /// against the decoded name, ignoring case. Calls add up.
+    /// </summary>
+    /// <param name="names">
+    /// Names of the query parameters to forward when present.
+    /// An empty list forwards none - the same as <see cref="ForwardNoQueryParameters"/>.
+    /// </param>
+    /// <remarks>
+    /// The restriction applies to the query string Porta appends to the backend URL. The
+    /// transformer still sees every parameter in <c>context.QueryParameters</c> and decides
+    /// itself what a request it builds by hand carries.
+    /// </remarks>
+    /// <exception cref="ArgumentException">A name is null or blank.</exception>
+    public TBuilder AllowForwardingQueryParameters(IEnumerable<string> names)
+    {
+        ArgumentNullException.ThrowIfNull(names);
+
+        _forwardedQueryParameters ??= new(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in names)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                throw new ArgumentException("Query parameter names must be non-empty.", nameof(names));
+            }
+            _forwardedQueryParameters.Add(name);
+        }
+
+        return Self;
+    }
+
+    /// <summary>
+    /// Forwards no query parameter of the incoming request to the backend configured with
+    /// <c>ToBackend/ToGet/.../ToAny/ToGraphQL</c>: the backend URL is called exactly as declared
+    /// (route placeholders filled in). Use it where the backend is called with the BFF's own
+    /// credentials and must not receive parameters a caller chose. A later
+    /// <see cref="AllowForwardingQueryParameters"/> opts individual names back in.
+    /// </summary>
+    public TBuilder ForwardNoQueryParameters()
+    {
+        _forwardedQueryParameters ??= new(StringComparer.OrdinalIgnoreCase);
         return Self;
     }
 
@@ -381,11 +454,26 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
         // request handler both see the final, order-independent policy on each named backend.
         ApplyDefaultBackendAuthPolicy();
 
+        // An explicit policy always wins over WithTokenExchange() when the request is sent, while
+        // the validators would still treat the endpoint as token-exchange. Declaring both is a
+        // contradiction, and the silent outcome - the backend called under the other policy, never
+        // with the user's exchanged token - is the dangerous one.
+        if (_useTokenExchange
+            && !string.IsNullOrEmpty(_backendAuthPolicy)
+            && !string.Equals(_backendAuthPolicy, BackendAuthPolicies.TokenExchange, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"Endpoint {_httpMethod} {_routePattern} declares WithTokenExchange(...) together with " +
+                $"WithBackendAuth(\"{_backendAuthPolicy}\"). The explicit policy would be used and the token " +
+                "exchange ignored. Remove one of the two.");
+        }
+
         ValidateAuthorizationRequirements();
         ValidateTrustedHostsForUserTokenForwarding();
         ValidateTokenExchangeAudienceResolvable();
         ValidateCacheableLegsAtStartup();
         ValidateForwardedHeaderConfiguration();
+        ValidateForwardedQueryParameterConfiguration();
 
         // Warn (don't fail) when a catch-all route is paired with a plain backend placeholder: the
         // '/' separators in the bound value would be encoded to %2F and the backend would 404 on
@@ -403,6 +491,7 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
             : _namedBackends;
         var enableRetries = _enableRetries;
         var maxRetryAttempts = _maxRetryAttempts;
+        var retryNonIdempotent = _retryNonIdempotent;
         var enableTelemetry = _options.EnableTelemetry;
         var transformerName = typeof(TTransformer).Name;
         var routePattern = _routePattern;
@@ -416,6 +505,8 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
         var backendRequestContentType = _backendRequestContentType;
         var forwardedRequestHeaders = _forwardedRequestHeaders;
         var forwardedHeaderDestinationHosts = _forwardedHeaderDestinationHosts;
+        var forwardedQueryParameters = _forwardedQueryParameters;
+        var passThroughGraphQL = _passThroughGraphQL;
         // Defense-in-depth: the auth metadata we attach below can be overridden by a caller
         // who chains .AllowAnonymous() onto the RouteHandlerBuilder we return from Build().
         // Re-check the principal inside the handler so user-token forwarding / token exchange
@@ -455,7 +546,7 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
             var metrics = enableTelemetry ? context.RequestServices.GetService<PortaMetrics>() : null;
 
             // Fixed category activity name; the specific transformer is carried on the
-            // bff.transformation.strategy tag (set below) so span cardinality stays bounded.
+            // porta.transformation.strategy tag (set below) so span cardinality stays bounded.
             using var activity = enableTelemetry
                 ? PortaActivitySource.Source.StartActivity(PortaActivitySource.Activities.Transformation, ActivityKind.Server)
                 : null;
@@ -480,10 +571,19 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
                         authProvider, context, allowOptional: !enforceUserIdentity, metrics, enableTelemetry)
                     : AuthenticationContext.Unauthenticated();
 
+                // The identity gate above saw the principal as it was when the request arrived.
+                // If resolving the context just signed the session out (refresh token rejected by
+                // the IdP), an endpoint that requires a user must not carry on with an empty one.
+                if (enforceUserIdentity && SessionTermination.IsTerminated(context))
+                {
+                    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    return;
+                }
+
                 // Optional-auth endpoints apply optional-flagged backend auth for authenticated
                 // callers and downgrade it for anonymous ones: there is no token to forward
-                // (BearerToken would warn-and-skip) or exchange (TokenExchange would fail the
-                // request), so the backend leg falls back to None. Mandatory user-identity backend
+                // or exchange (BearerToken and TokenExchange would both fail the request), so the
+                // backend leg falls back to None. Mandatory user-identity backend
                 // auth cannot reach this point on an optional endpoint - startup rejects it.
                 var anonymousCaller = optionalUserIdentity && !authContext.IsAuthenticated;
 
@@ -507,9 +607,9 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
                     HttpContext = context,
                     AuthContext = authContext,
                     CancellationToken = context.RequestAborted,
-                    RouteValues = context.Request.RouteValues.ToDictionary(
-                        kvp => kvp.Key,
-                        kvp => kvp.Value),
+                    // Route-value names are case-insensitive in ASP.NET Core routing; the copy
+                    // keeps that, as the header copy below does.
+                    RouteValues = TransformerContextValues.CopyRouteValues(context.Request.RouteValues),
                     QueryParameters = context.Request.Query.ToDictionary(
                         kvp => kvp.Key,
                         kvp => kvp.Value),
@@ -531,9 +631,16 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
                         ? context.Request.Method
                         : backendMethod!;
 
+                    // The inbound query string is forwarded in full unless the endpoint restricted
+                    // it (AllowForwardingQueryParameters / ForwardNoQueryParameters).
                     var interpolatedUrl = RouteUrlInterpolator.AppendQueryString(
                         RouteUrlInterpolator.Interpolate(backendUrl!, transformerContext.RouteValues),
-                        context.Request.QueryString.Value);
+                        ForwardedQueryParameters.Filter(context.Request.QueryString.Value, forwardedQueryParameters));
+
+                    if (passThroughGraphQL is not null)
+                    {
+                        transformerContext.Properties[PassThroughGraphQLOperation.PropertyKey] = passThroughGraphQL;
+                    }
 
                     transformerContext.Properties["BackendRequest"] = new BackendRequest
                     {
@@ -553,6 +660,7 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
                             : backendAuthPolicy,
                         EnableRetries = enableRetries,
                         MaxRetryAttempts = maxRetryAttempts,
+                        RetryNonIdempotent = retryNonIdempotent,
                         RequestContentType = backendRequestContentType ?? ContentType.Json
                     };
                 }
@@ -598,9 +706,7 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
                 var inner = ex.InnerException ?? ex;
                 logger.TransformerRequestDeserializationError(typeof(TTransformer).Name, inner);
 
-                activity?.SetStatus(ActivityStatusCode.Error, inner.Message);
-                activity?.SetTag(PortaActivitySource.Tags.ErrorType, "JsonException");
-                activity?.SetTag(PortaActivitySource.Tags.ErrorMessage, inner.Message);
+                activity.RecordError(inner, context.RequestServices, errorType: "JsonException");
 
                 if (!context.Response.HasStarted)
                 {
@@ -611,13 +717,27 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
                     await context.Response.WriteAsJsonAsync(new { error = "Invalid request body" }, context.RequestAborted);
                 }
             }
+            catch (BadHttpRequestException ex)
+            {
+                // The request itself was rejected while its body was read: too large (413),
+                // malformed framing (400), a body that is not JSON (415). Answer with that status
+                // instead of a 500; the reason is logged as a warning, like a body that fails to parse.
+                logger.TransformerRequestRejected(typeof(TTransformer).Name, ex.StatusCode, ex.Message);
+
+                activity?.SetStatus(ActivityStatusCode.Error, "Bad request");
+                activity?.SetTag(PortaActivitySource.Tags.ErrorType, nameof(BadHttpRequestException));
+
+                if (!context.Response.HasStarted)
+                {
+                    context.Response.StatusCode = ex.StatusCode;
+                    await context.Response.WriteAsJsonAsync(new { error = "Invalid request" }, context.RequestAborted);
+                }
+            }
             catch (HttpRequestException ex)
             {
                 logger.TransformerBackendError(typeof(TTransformer).Name, ex);
 
-                activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-                activity?.SetTag(PortaActivitySource.Tags.ErrorType, "HttpRequestException");
-                activity?.SetTag(PortaActivitySource.Tags.ErrorMessage, ex.Message);
+                activity.RecordError(ex, context.RequestServices);
 
                 if (!context.Response.HasStarted)
                 {
@@ -636,9 +756,7 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
             {
                 logger.TransformerError(typeof(TTransformer).Name, ex);
 
-                activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-                activity?.SetTag(PortaActivitySource.Tags.ErrorType, ex.GetType().Name);
-                activity?.SetTag(PortaActivitySource.Tags.ErrorMessage, ex.Message);
+                activity.RecordError(ex, context.RequestServices);
 
                 if (!context.Response.HasStarted)
                 {
@@ -743,6 +861,25 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
     // BackendCaller.ApplyBackendAuthAsync for hand-built BackendRequests that bypass this builder.
     private void ValidateTrustedHostsForUserTokenForwarding()
     {
+        // Independent of the backend-auth policy: a host the caller can choose is where the
+        // BFF's own credentials go just as well as the user's token.
+        if (!string.IsNullOrEmpty(_backendUrl) && RouteUrlInterpolator.HasPlaceholderInAuthority(_backendUrl))
+        {
+            throw new InvalidOperationException(
+                $"Endpoint '{_routePattern ?? "ToBackend"}': {RouteUrlInterpolator.AuthorityPlaceholderMessage(_backendUrl)}");
+        }
+
+        foreach (var name in _namedBackends.Names)
+        {
+            if (_namedBackends.TryGet(name, out var named)
+                && named is not null
+                && RouteUrlInterpolator.HasPlaceholderInAuthority(named.UrlTemplate))
+            {
+                throw new InvalidOperationException(
+                    $"Backend '{named.Name}': {RouteUrlInterpolator.AuthorityPlaceholderMessage(named.UrlTemplate)}");
+            }
+        }
+
         var validator = _services.GetService<ITrustedHostValidator>();
         if (validator is null)
         {
@@ -814,15 +951,31 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
         }
     }
 
+    // Like AllowForwardingHeaders(), the query allow-list acts on the single-backend request the
+    // endpoint handler builds. Named backend legs never receive the inbound query string at all,
+    // so a list of names to forward to them promises something that cannot happen.
+    // ForwardNoQueryParameters() alone states what such an endpoint does anyway and is accepted.
+    private void ValidateForwardedQueryParameterConfiguration()
+    {
+        if (_forwardedQueryParameters is { Count: > 0 } && string.IsNullOrEmpty(_backendUrl))
+        {
+            throw new InvalidOperationException(
+                $"Porta: endpoint '{_httpMethod} {_routePattern}' calls AllowForwardingQueryParameters() but " +
+                "configures no single backend (ToBackend/ToGet/...). The inbound query string is not forwarded " +
+                "to named multi-backend legs; read context.QueryParameters inside the transformer instead.");
+        }
+    }
+
     // Cross-check every cacheable leg of an AggregatingTransformer at boot, so a user-varying leg
     // cached without a per-user key (or a non-cacheable verb, or a missing HybridCache registration)
     // fails at startup instead of on the first request. The same checks run again at request time -
-    // this is a fail-fast front-stop, not a replacement. Only named-backend aggregating transformers
-    // have cacheable legs (WithCache is declared on a named backend leg), so other endpoints are a no-op.
+    // this is a fail-fast front-stop, not a replacement. Only aggregating transformers have legs, so
+    // other endpoints are a no-op. An endpoint that declares no named backend at all is checked as
+    // well: mapped with ToGet(url)/ToBackend(...) instead of ToBackends(...), every leg of the
+    // transformer is one that names no declared backend.
     private void ValidateCacheableLegsAtStartup()
     {
-        if (_namedBackends.Count == 0
-            || !typeof(ICacheableLegIntrospection).IsAssignableFrom(typeof(TTransformer)))
+        if (!typeof(ICacheableLegIntrospection).IsAssignableFrom(typeof(TTransformer)))
         {
             return;
         }
@@ -857,6 +1010,17 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
         var hasCacheableLeg = false;
         foreach (var config in configs)
         {
+            // A leg whose name matches no declared backend can never be called: at request time
+            // the lookup throws inside the per-leg handler, which records the leg as failed and
+            // the endpoint answers 200 with that section missing - on every request.
+            if (!_namedBackends.TryGet(config.Name, out var declared) || declared is null)
+            {
+                throw new InvalidOperationException(
+                    $"Transformer '{typeof(TTransformer).Name}' configures backend leg '{config.Name}', but the " +
+                    "endpoint declares no backend with that name in ToBackends(...). Check the spelling, or " +
+                    "add the backend to the endpoint.");
+            }
+
             if (config.Cache is null)
             {
                 continue;
@@ -864,14 +1028,15 @@ public abstract class TransformerEndpointBuilderBase<TTransformer, TBuilder> : B
 
             hasCacheableLeg = true;
 
-            // Optional-auth endpoints admit anonymous callers, who have no subject to partition a
-            // per-user cache by - the request-time guard would fail every anonymous hit with a 500.
-            // Reject the combination at boot instead.
-            if (_optionalUserIdentity && config.Cache.VaryByUser)
+            // Any endpoint that admits anonymous callers - optional auth, AllowAnonymous(), or the
+            // default when RequireAuthorizationByDefault is off - has callers with no subject to
+            // partition a per-user cache by; the request-time guard would fail each of them with
+            // a 500. Reject the combination at boot instead.
+            if (!GetEffectiveRequireAuth() && config.Cache.VaryByUser)
             {
                 throw new InvalidOperationException(
                     $"Transformer '{typeof(TTransformer).Name}' caches backend leg '{config.Name}' with " +
-                    "varyByUser: true, but the endpoint uses AllowAnonymousWithOptionalAuth(). Anonymous " +
+                    "varyByUser: true, but the endpoint does not require authentication. Anonymous " +
                     "callers have no user to partition the cache by, so every anonymous request would fail. " +
                     "Use RequireAuth(), remove varyByUser, or drop caching for this leg.");
             }
@@ -906,13 +1071,27 @@ public sealed class TransformerEndpointBuilder<TTransformer, TRequest, TResponse
     protected override async Task<object?> InvokeTransformerAsync(HttpContext httpContext, TransformerContext transformerContext)
     {
         TRequest? requestBody = default;
-        // Gate on the presence of a JSON body, not the HTTP verb. Body-bearing DELETE and OPTIONS
+        // Gate on the presence of a body, not the HTTP verb. Body-bearing DELETE and OPTIONS
         // requests (and FromAny mappings that forward arbitrary methods) carry client payloads just
         // like POST/PUT/PATCH; a verb allow-list dropped them, handing the transformer default(TRequest)
-        // and diverging from raw-forward, which forwards any present body. HasJsonContentType() is false
-        // for body-less GET/HEAD (no Content-Type), so those still skip deserialization.
-        if (httpContext.Request.HasJsonContentType())
+        // and diverging from raw-forward, which forwards any present body. Nor is a JSON Content-Type
+        // alone a body: many clients send one on every request, including body-less DELETEs and
+        // POST triggers with Content-Length: 0, and those get default(TRequest) like any other
+        // request without a body. A request that announces a body and sends none (chunked, nothing
+        // in it) is treated as one with a body.
+        if (RequestBodyDetection.HasBody(httpContext.Request))
         {
+            if (!httpContext.Request.HasJsonContentType())
+            {
+                // A typed body is read as JSON and nothing else. A body sent as text/plain, as a
+                // form, or without a Content-Type used to be skipped like an absent one: the
+                // transformer got default(TRequest) and sent the backend a body-less call or failed
+                // on the null. The client is told instead.
+                throw new BadHttpRequestException(
+                    "The request body is not JSON (Content-Type must be application/json or a +json type)",
+                    StatusCodes.Status415UnsupportedMediaType);
+            }
+
             try
             {
                 requestBody = await httpContext.Request.ReadFromJsonAsync<TRequest>(httpContext.RequestAborted);
@@ -1010,6 +1189,49 @@ internal static class ForwardedRequestHeaders
 }
 
 /// <summary>
+/// Restricts the inbound query string a typed endpoint appends to its backend URL to the names
+/// listed with <c>AllowForwardingQueryParameters()</c>. Exposed for unit testing.
+/// </summary>
+internal static class ForwardedQueryParameters
+{
+    /// <summary>
+    /// Returns the part of <paramref name="inboundQueryString"/> (leading <c>?</c> included) that
+    /// may be forwarded: all of it when <paramref name="allowedNames"/> is null (no restriction),
+    /// otherwise the pairs whose decoded name is listed - null when none is.
+    /// </summary>
+    public static string? Filter(string? inboundQueryString, IReadOnlySet<string>? allowedNames)
+    {
+        if (allowedNames is null || string.IsNullOrEmpty(inboundQueryString))
+        {
+            return inboundQueryString;
+        }
+
+        if (allowedNames.Count == 0)
+        {
+            return null;
+        }
+
+        // Pairs are kept as the client sent them (encoding, order, repeats); only whole pairs
+        // are dropped, so a kept value is never re-encoded.
+        System.Text.StringBuilder? kept = null;
+        foreach (var pair in inboundQueryString.AsSpan(1).ToString().Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            // Compared by decoded name, so "user%49d" and "userId" are the same parameter - the
+            // decoding RouteUrlInterpolator.AppendQueryString applies to names the backend URL fixes.
+            if (!allowedNames.Contains(RouteUrlInterpolator.QueryParameterName(pair)))
+            {
+                continue;
+            }
+
+            kept ??= new System.Text.StringBuilder();
+            kept.Append(kept.Length == 0 ? '?' : '&').Append(pair);
+        }
+
+        return kept?.ToString();
+    }
+}
+
+/// <summary>
 /// Marks a failure to deserialize the incoming request body (as opposed to a serialization failure
 /// on the response). The endpoint handler maps this to a 400 "Invalid request body"; an uncaught
 /// <see cref="JsonException"/> from response serialization falls through to a generic 500.
@@ -1041,4 +1263,8 @@ internal static partial class TransformerEndpointLogging
                   "instantiated/configured outside a request scope ({Reason}). Per-leg cache safety is " +
                   "still enforced at request time.")]
     public static partial void CacheStartupValidationSkipped(this ILogger logger, string transformerName, string reason);
+
+    [LoggerMessage(EventId = 14046, Level = LogLevel.Warning,
+        Message = "Transformer {TransformerName} request rejected with status {StatusCode}: {Reason}")]
+    public static partial void TransformerRequestRejected(this ILogger logger, string transformerName, int statusCode, string reason);
 }

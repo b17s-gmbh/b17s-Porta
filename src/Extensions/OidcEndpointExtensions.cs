@@ -65,7 +65,7 @@ public static class OidcEndpointExtensions
         ArgumentNullException.ThrowIfNull(app);
         ArgumentException.ThrowIfNullOrEmpty(path);
 
-        // Presence of the registry is the sentinel for AddOidcEndpoints having run; without it
+        // Presence of the registry is the sentinel for AddPortaOidcEndpoints having run; without it
         // the middleware would fail at pipeline build with an opaque "Unable to resolve service
         // for type 'IReturnUrlProtector'" instead of this actionable message.
         var registry = GetPipelineRegistry(app, nameof(UseOidcLogin));
@@ -327,7 +327,15 @@ public static class OidcEndpointExtensions
     {
         ArgumentNullException.ThrowIfNull(app);
         ArgumentException.ThrowIfNullOrEmpty(path);
+        if (!path.StartsWith('/'))
+        {
+            // The branch predicate below converts the path on every request, and that conversion
+            // throws for a value without a leading slash - for every request to the application.
+            throw new ArgumentException(
+                $"The session admin path must start with '/'. Got: '{path}'.", nameof(path));
+        }
 
+        var adminPath = new PathString(path);
         var options = BuildEndpointOptions(app, configureOptions);
 
         // Validate that a policy is specified
@@ -350,19 +358,17 @@ public static class OidcEndpointExtensions
         // Use authorization middleware for the session admin path
         // We'll map this as a branch with authorization
         app.UseWhen(
-            context => context.Request.Path.StartsWithSegments(path),
+            context => context.Request.Path.StartsWithSegments(adminPath),
             branch =>
             {
                 branch.UseAuthorization();
                 branch.Use(async (context, next) =>
                 {
                     // Check authorization manually since middleware doesn't have RequireAuthorization
-                    var authService = context.RequestServices.GetRequiredService<IAuthorizationService>();
-                    var result = await authService.AuthorizeAsync(context.User, options.RequirePolicy);
-
-                    if (!result.Succeeded)
+                    var outcome = await SessionAdminAuthorization.EvaluateAsync(context, options.RequirePolicy);
+                    if (outcome != SessionAdminAuthorization.Outcome.Allowed)
                     {
-                        context.Response.StatusCode = context.User.Identity?.IsAuthenticated == true ? 403 : 401;
+                        context.Response.StatusCode = outcome == SessionAdminAuthorization.Outcome.Forbidden ? 403 : 401;
                         await context.Response.WriteAsJsonAsync(new { error = "Access denied" }, context.RequestAborted);
                         return;
                     }
@@ -402,8 +408,8 @@ public static class OidcEndpointExtensions
     private static OidcEndpointPipelineRegistry GetPipelineRegistry(IApplicationBuilder app, string methodName)
         => app.ApplicationServices.GetService<OidcEndpointPipelineRegistry>()
             ?? throw new InvalidOperationException(
-                $"{methodName} requires services.AddOidcEndpoints() to have been called " +
-                "(or AddPortaOidcAuth, which wires it internally).");
+                $"{methodName} requires services.AddPortaOidcEndpoints() to have been called " +
+                "(or AddPortaAuthentication, which wires it internally).");
 
     /// <summary>
     /// Re-runs the registry verification on the first request when requirements were recorded
@@ -432,17 +438,22 @@ public static class OidcEndpointExtensions
 /// </summary>
 public static class OidcEndpointServiceExtensions
 {
+    /// <inheritdoc cref="AddPortaOidcEndpoints"/>
+    [Obsolete("Use AddPortaOidcEndpoints instead. This alias will be removed in 1.0.")]
+    public static IServiceCollection AddOidcEndpoints(this IServiceCollection services)
+        => services.AddPortaOidcEndpoints();
+
     /// <summary>
     /// Registers services required for OIDC endpoints.
     /// Call this if you plan to use UseOidcLogin, UseOidcLogout, UseOidcBackChannelLogout, or UseSessionAdmin.
     /// </summary>
     /// <remarks>
-    /// This is automatically called by AddPortaOidcAuth(), so you only need to call this
+    /// This is automatically called by AddPortaAuthentication(), so you only need to call this
     /// if you're using a custom authentication provider but still want the OIDC endpoints.
     /// </remarks>
     /// <param name="services">The service collection</param>
     /// <returns>The service collection for chaining</returns>
-    public static IServiceCollection AddOidcEndpoints(this IServiceCollection services)
+    public static IServiceCollection AddPortaOidcEndpoints(this IServiceCollection services)
     {
         ArgumentNullException.ThrowIfNull(services);
 
@@ -455,10 +466,10 @@ public static class OidcEndpointServiceExtensions
         // entirely - decoys that made Configure<T> look supported when it wasn't.)
         services.AddOptions();
 
-        // Data protection: AddPortaOidcAuth configures it with app-name + key-lifetime
+        // Data protection: AddPortaAuthentication configures it with app-name + key-lifetime
         // via AddInfrastructure (AuthenticationServiceExtensions). This call is the
         // idempotent floor for the standalone path (custom auth provider calling
-        // AddOidcEndpoints directly) so IReturnUrlProtector's IDataProtectionProvider
+        // AddPortaOidcEndpoints directly) so IReturnUrlProtector's IDataProtectionProvider
         // dependency always resolves; it intentionally does not reapply those settings.
         services.AddDataProtection();
         services.TryAddSingleton<IReturnUrlProtector, ReturnUrlProtector>();

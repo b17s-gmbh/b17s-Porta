@@ -86,6 +86,27 @@ public class OidcLogoutMiddlewareTests
         Assert.Equal(0, revocation.Calls);
     }
 
+    // The absolute target is redirected to as written, so the characters refused in relative
+    // paths are refused here too - also for a same-origin or allow-listed host.
+    [Theory]
+    [InlineData("https://app.example.com/a\\b")]
+    [InlineData("https://app.example.com\\@evil.com/")]
+    [InlineData("https://app.example.com/\t/evil.com")]
+    [InlineData("https://app.example.com/a\u0001b")]
+    public async Task InvokeAsync_AbsoluteRedirectWithUnsafeCharacter_Returns400(string redirectUri)
+    {
+        var (middleware, httpContext, fakeAuth, revocation) = CreateScenario(
+            redirectUri, authenticated: true, returnJson: true,
+            requestHost: "app.example.com",
+            allowedRedirectHosts: ["app.example.com"]);
+
+        await middleware.InvokeAsync(httpContext, revocation);
+
+        Assert.Equal(400, httpContext.Response.StatusCode);
+        Assert.Equal(0, fakeAuth.SignOutCalls);
+        Assert.Equal(0, revocation.Calls);
+    }
+
     [Fact]
     public async Task InvokeAsync_PlainHttpAbsoluteRedirect_Returns400_EvenWhenSameOrigin()
     {
@@ -165,6 +186,38 @@ public class OidcLogoutMiddlewareTests
 
         Assert.Equal(400, httpContext.Response.StatusCode);
         Assert.Equal(0, fakeAuth.SignOutCalls);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_LoopbackRedirect_WithANonWebScheme_IsRejected()
+    {
+        // A loopback "host" does not make `javascript:` a redirect target.
+        var (middleware, httpContext, fakeAuth, revocation) = CreateScenario(
+            "javascript://localhost/%0aalert(1)", authenticated: true, returnJson: true,
+            requestHost: "localhost", allowLocalhost: true);
+
+        await middleware.InvokeAsync(httpContext, revocation);
+
+        Assert.Equal(400, httpContext.Response.StatusCode);
+        Assert.Equal(0, fakeAuth.SignOutCalls);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_RequestAbortedByTheBrowser_StillRevokesAndSignsOut()
+    {
+        // "Log out" and close the tab: the request is aborted while the logout is under way.
+        // Nothing of the teardown may depend on the browser still listening.
+        var (middleware, httpContext, fakeAuth, revocation) = CreateScenario(
+            "/", authenticated: true, returnJson: false, performGlobalLogout: true);
+        using var aborted = new CancellationTokenSource();
+        await aborted.CancelAsync();
+        httpContext.RequestAborted = aborted.Token;
+
+        await middleware.InvokeAsync(httpContext, revocation);
+
+        Assert.Equal(1, revocation.Calls);
+        Assert.False(revocation.LastCancellationToken.IsCancellationRequested);
+        Assert.True(fakeAuth.SignOutCalls > 0);
     }
 
     [Fact]
@@ -390,7 +443,7 @@ public class OidcLogoutMiddlewareTests
         await middleware.InvokeAsync(httpContext, revocation);
 
         Assert.Equal(403, httpContext.Response.StatusCode);
-        var failures = harness.Drain("bff.csrf.validation_failures");
+        var failures = harness.Drain("porta.csrf.validation_failures");
         Assert.Single(failures);
         Assert.Equal("oidc_logout", failures[0].Tags["reason"]);
     }
@@ -430,6 +483,8 @@ public class OidcLogoutMiddlewareTests
         Assert.Equal("sid-logout-test", sessions.LastTerminatedSessionId);
         Assert.Equal("logout", sessions.LastReason);
         Assert.False(sessions.LastRevokeTokens);
+        // Not tied to the request: an aborted logout must still end the session.
+        Assert.False(sessions.LastCancellationToken.CanBeCanceled);
     }
 
     private sealed class RecordingSessionManagement : b17s.Porta.Auth.Sessions.ISessionManagementService
@@ -438,20 +493,23 @@ public class OidcLogoutMiddlewareTests
         public string? LastReason { get; private set; }
         public bool? LastRevokeTokens { get; private set; }
 
-        public Task<bool> TerminateSessionAsync(string sessionId, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
+        public CancellationToken LastCancellationToken { get; private set; }
+
+        public Task<b17s.Porta.Auth.Sessions.SessionTerminationResult> TerminateSessionAsync(string sessionId, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified")
         {
+            LastCancellationToken = cancellationToken;
             LastTerminatedSessionId = sessionId;
             LastRevokeTokens = revokeTokens;
             LastReason = reason;
-            return Task.FromResult(true);
+            return Task.FromResult(new b17s.Porta.Auth.Sessions.SessionTerminationResult(true, b17s.Porta.Auth.Sessions.SessionTokenRevocation.NotRequested));
         }
 
         public Task RegisterSessionAsync(string sessionId, string userId, string? email = null, string? ipAddress = null, string? userAgent = null, string? encryptedRefreshToken = null) => Task.CompletedTask;
         public Task UpdateRefreshTokenAsync(string sessionId, string? encryptedRefreshToken) => Task.CompletedTask;
         public string? ProtectRefreshToken(string? refreshToken) => refreshToken;
         public Task<IReadOnlyList<b17s.Porta.Auth.Sessions.SessionInfo>> GetSessionsByEmailAsync(string email, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<b17s.Porta.Auth.Sessions.SessionInfo>>([]);
-        public Task<int> TerminateSessionsByEmailAsync(string email, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified") => Task.FromResult(0);
-        public Task<int> TerminateSessionsBySubjectAsync(string subject, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified") => Task.FromResult(0);
+        public Task<b17s.Porta.Auth.Sessions.SessionsTerminationResult> TerminateSessionsByEmailAsync(string email, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified") => Task.FromResult(new b17s.Porta.Auth.Sessions.SessionsTerminationResult(0, 0, 0));
+        public Task<b17s.Porta.Auth.Sessions.SessionsTerminationResult> TerminateSessionsBySubjectAsync(string subject, bool revokeTokens = true, CancellationToken cancellationToken = default, string reason = "unspecified") => Task.FromResult(new b17s.Porta.Auth.Sessions.SessionsTerminationResult(0, 0, 0));
         public Task TouchSessionAsync(string sessionId) => Task.CompletedTask;
     }
 
@@ -518,7 +576,7 @@ public class OidcLogoutMiddlewareTests
             properties.StoreTokens([new() { Name = "refresh_token", Value = refreshToken ?? "" }]);
             // Mirror the session-id the OIDC handler stamps onto the ticket at sign-in, so the
             // logout path can terminate the matching server-side session for gauge balance.
-            properties.Items[".bff.session_id"] = "sid-logout-test";
+            properties.Items[".porta.session_id"] = "sid-logout-test";
             return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(principal, properties, scheme)));
         }
 
@@ -561,8 +619,13 @@ public class OidcLogoutMiddlewareTests
 
         public Task<bool> RevokeTokenAsync(string token, TokenRevocationOptions options, string? tokenTypeHint = null, CancellationToken cancellationToken = default)
             => Record(token, tokenTypeHint);
+        public CancellationToken LastCancellationToken { get; private set; }
+
         public Task<bool> RevokeTokenAsync(string token, string? tokenTypeHint = null, CancellationToken cancellationToken = default)
-            => Record(token, tokenTypeHint);
+        {
+            LastCancellationToken = cancellationToken;
+            return Record(token, tokenTypeHint);
+        }
         public Task<TokenRevocationBatchResult> RevokeTokensAsync(TokenRevocationOptions options, CancellationToken cancellationToken, params (string Token, string? TokenTypeHint)[] tokens)
             => Task.FromResult(new TokenRevocationBatchResult { Outcomes = tokens.Select(t => new TokenRevocationOutcome(t.TokenTypeHint, true)).ToList() });
         public Task<TokenRevocationBatchResult> RevokeTokensAsync(CancellationToken cancellationToken, params (string Token, string? TokenTypeHint)[] tokens)

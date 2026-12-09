@@ -97,7 +97,7 @@ internal sealed class DistributedCacheHealthCheck(
         }
         catch (Exception ex)
         {
-            HealthCheckTelemetry.CompleteProbe(activity, success: false, ex.Message);
+            HealthCheckTelemetry.FailProbe(activity, ex, serviceProvider);
             return new HealthCheckResult(
                 context.Registration.FailureStatus,
                 $"distributed cache probe failed ({implementation})", ex, data);

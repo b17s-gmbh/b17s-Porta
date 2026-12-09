@@ -23,11 +23,11 @@ public sealed class AuthInstrumentationTests
         var result = await AuthInstrumentation.ResolveAsync(provider, new DefaultHttpContext(), allowOptional: false, harness.Metrics, enableTelemetry: true);
 
         Assert.True(result.IsAuthenticated);
-        var successes = harness.Drain("bff.auth.successes");
+        var successes = harness.Drain("porta.auth.successes");
         Assert.Single(successes);
         Assert.Equal("SessionAuthProvider", successes[0].Tags["provider"]);
-        Assert.Empty(harness.Drain("bff.auth.failures"));
-        Assert.Single(harness.Drain("bff.auth.duration"));
+        Assert.Empty(harness.Drain("porta.auth.failures"));
+        Assert.Single(harness.Drain("porta.auth.duration"));
     }
 
     [Fact]
@@ -39,10 +39,10 @@ public sealed class AuthInstrumentationTests
         var result = await AuthInstrumentation.ResolveAsync(provider, new DefaultHttpContext(), allowOptional: false, harness.Metrics, enableTelemetry: true);
 
         Assert.False(result.IsAuthenticated);
-        var failures = harness.Drain("bff.auth.failures");
+        var failures = harness.Drain("porta.auth.failures");
         Assert.Single(failures);
         Assert.Equal("unauthenticated", failures[0].Tags["reason"]);
-        Assert.Empty(harness.Drain("bff.auth.successes"));
+        Assert.Empty(harness.Drain("porta.auth.successes"));
     }
 
     [Fact]
@@ -55,9 +55,9 @@ public sealed class AuthInstrumentationTests
 
         await AuthInstrumentation.ResolveAsync(provider, new DefaultHttpContext(), allowOptional: true, harness.Metrics, enableTelemetry: true);
 
-        Assert.Empty(harness.Drain("bff.auth.successes"));
-        Assert.Empty(harness.Drain("bff.auth.failures"));
-        Assert.Single(harness.Drain("bff.auth.duration"));
+        Assert.Empty(harness.Drain("porta.auth.successes"));
+        Assert.Empty(harness.Drain("porta.auth.failures"));
+        Assert.Single(harness.Drain("porta.auth.duration"));
     }
 
     [Fact]

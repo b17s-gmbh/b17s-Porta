@@ -129,6 +129,21 @@ public interface IBackendCaller
     /// A <see cref="RawBackendResult"/> containing the raw HTTP response.
     /// The caller is responsible for disposing the result when done.
     /// </returns>
+    /// <remarks>
+    /// The body is streamed, never buffered, so whether the call can be sent a second time
+    /// depends on <paramref name="requestBody"/>:
+    /// <list type="bullet">
+    /// <item><description>A seekable stream can be re-sent: <see cref="BackendRequest.EnableRetries"/>
+    /// is honoured.</description></item>
+    /// <item><description>A non-seekable stream (such as <c>HttpRequest.Body</c>) is sent exactly
+    /// once: <see cref="BackendRequest.EnableRetries"/> is ignored.</description></item>
+    /// </list>
+    /// A backend <c>401</c> is returned as it is; raw calls take no part in the refresh-on-401 retry.
+    /// When <paramref name="requestBody"/> is the inbound request body and the server rejects it
+    /// while it is read (too large, too slow, malformed), the
+    /// <see cref="Microsoft.AspNetCore.Http.BadHttpRequestException"/> is thrown to the caller
+    /// with its own status code rather than reported as a backend failure.
+    /// </remarks>
     Task<RawBackendResult> CallRawAsync(BackendRequest request, Stream requestBody, string contentType, CancellationToken cancellationToken);
 }
 
@@ -548,7 +563,35 @@ public static class BackendAuthPolicies
     /// </summary>
     /// <param name="policy">The authentication policy name</param>
     /// <returns>True if the policy requires user authentication</returns>
-    public static bool RequiresUserIdentity(string? policy) => policy is BearerToken or TokenExchange;
+    public static bool RequiresUserIdentity(string? policy) => Normalize(policy) is BearerToken or TokenExchange;
+
+    private static readonly string[] BuiltIn = [None, BasicAuth, ApiKey, ClientCredentials, BearerToken, TokenExchange];
+
+    /// <summary>
+    /// Returns the canonical spelling of a built-in policy name, or <paramref name="policy"/>
+    /// unchanged for custom policies. The handler registry resolves names case-insensitively,
+    /// so every identity-aware guard (trusted hosts, anonymous pairing, refresh-on-401) must see
+    /// the same policy the registry will run - <c>"bearertoken"</c> is <see cref="BearerToken"/>.
+    /// </summary>
+    /// <param name="policy">The authentication policy name</param>
+    /// <returns>The canonical built-in name, or the input when it is not a built-in policy</returns>
+    public static string? Normalize(string? policy)
+    {
+        if (policy is null)
+        {
+            return null;
+        }
+
+        foreach (var name in BuiltIn)
+        {
+            if (string.Equals(name, policy, StringComparison.OrdinalIgnoreCase))
+            {
+                return name;
+            }
+        }
+
+        return policy;
+    }
 }
 
 /// <summary>
@@ -581,6 +624,10 @@ public record BackendRequest
     /// caller applies them to the outbound <see cref="System.Net.Http.StreamContent"/>. Only
     /// honoured when a request body is forwarded. <c>Content-Type</c> is supplied separately via
     /// the body overload of <see cref="IBackendCaller.CallRawAsync(BackendRequest, System.IO.Stream, string, System.Threading.CancellationToken)"/>.
+    /// A <c>Content-Length</c> entry declares the exact number of bytes the body stream will
+    /// yield; the body is then sent with that length instead of chunked. Set it only from a
+    /// length you know (raw forwarding uses the inbound length the server validated) - a stream
+    /// that yields a different number of bytes fails the call.
     /// </summary>
     public Dictionary<string, string>? ContentHeaders { get; init; }
 
@@ -590,15 +637,18 @@ public record BackendRequest
     public string? AccessToken { get; init; }
 
     /// <summary>
-    /// Optional timeout override for this specific request, applied to <c>HttpClient.Timeout</c>.
+    /// Optional timeout override for this specific request: how long one attempt may take until
+    /// the backend's response headers arrive. Replaces <c>PortaCore:DefaultTimeout</c> for this call.
     /// </summary>
     /// <remarks>
-    /// With <see cref="EnableRetries"/> set, this is a <b>total</b> budget across the whole
-    /// resilience pipeline (all retry attempts plus back-off), not a per-attempt timeout - because
-    /// <c>HttpClient.Timeout</c> wraps the entire send including retries. A value of 5s does not
-    /// grant 3×5s for three attempts; it caps the combined duration at 5s. Per-attempt and total
-    /// budgets for the retrying client are otherwise governed by the standard resilience handler
-    /// (see <see cref="b17s.Porta.Extensions.PortaHttpClients.BackendWithRetries"/>, registered by <c>AddPortaCore</c>).
+    /// Without <see cref="EnableRetries"/> there is one attempt and this is its timeout.
+    /// With <see cref="EnableRetries"/> it is the timeout of <b>each</b> attempt; an attempt that
+    /// times out is retried like any other transient failure. All attempts and the back-off
+    /// between them (about 2s before the first retry, growing exponentially) share a total budget
+    /// of twice this value, enforced by the resilience pipeline of
+    /// <see cref="b17s.Porta.Extensions.PortaHttpClients.BackendWithRetries"/> - so a value of 5s
+    /// bounds the call at 10s however many retries are configured, and retries stop when that
+    /// budget is spent. Either timeout surfaces as <c>504</c>.
     /// </remarks>
     public TimeSpan? Timeout { get; init; }
 
@@ -619,7 +669,7 @@ public record BackendRequest
     /// Backend authentication policy to use (e.g., "BasicAuth", "BearerToken").
     /// See <see cref="BackendAuthPolicies"/> for available options.
     /// </summary>
-    public string? BackendAuthPolicy { get; init; }
+    public string? BackendAuthPolicy { get; init => field = BackendAuthPolicies.Normalize(value); }
 
     /// <summary>
     /// Logical name of the backend this request targets. Used by built-in auth
@@ -641,6 +691,12 @@ public record BackendRequest
     /// Default: 3
     /// </summary>
     public int MaxRetryAttempts { get; init; } = 3;
+
+    /// <summary>
+    /// Whether retries also apply to non-idempotent methods (<c>POST</c>, <c>PATCH</c>).
+    /// Only used when EnableRetries is true. Default: false - a retried write may be performed twice.
+    /// </summary>
+    public bool RetryNonIdempotent { get; init; }
 
     /// <summary>
     /// Content type used to serialize the request body sent to the backend.
@@ -692,7 +748,7 @@ public record NamedBackendEndpoint
     /// Backend authentication policy to use.
     /// See <see cref="BackendAuthPolicies"/> for available options.
     /// </summary>
-    public string? BackendAuthPolicy { get; init; }
+    public string? BackendAuthPolicy { get; init => field = BackendAuthPolicies.Normalize(value); }
 
     /// <summary>
     /// Whether this endpoint forwards the user's token directly (via WithUserToken()).
@@ -720,6 +776,12 @@ public record NamedBackendEndpoint
     /// Default: 3
     /// </summary>
     public int MaxRetryAttempts { get; init; } = 3;
+
+    /// <summary>
+    /// Whether retries also apply to non-idempotent methods (<c>POST</c>, <c>PATCH</c>).
+    /// Only used when EnableRetries is true. Default: false - a retried write may be performed twice.
+    /// </summary>
+    public bool RetryNonIdempotent { get; init; }
 
     /// <summary>
     /// Creates a BackendRequest from this endpoint configuration.
@@ -751,7 +813,8 @@ public record NamedBackendEndpoint
             Timeout = Timeout,
             BackendAuthPolicy = BackendAuthPolicy,
             EnableRetries = EnableRetries,
-            MaxRetryAttempts = MaxRetryAttempts
+            MaxRetryAttempts = MaxRetryAttempts,
+            RetryNonIdempotent = RetryNonIdempotent
         };
     }
 
@@ -796,7 +859,7 @@ public record NamedBackendEndpoint
 /// <code>
 /// .ToBackends(b =&gt; b
 ///     .ToGet("UserInfo", $"{url}/userinfo").WithAuth(BackendAuthPolicies.BearerToken)
-///     .ToPost("Orders", $"{url}/orders").WithTokenExchange("order-api").WithRetries(3))
+///     .ToGet("Orders", $"{url}/orders").WithTokenExchange("order-api").WithRetries(3))
 /// </code>
 /// </summary>
 public sealed class NamedBackendEndpointsBuilder
@@ -880,8 +943,13 @@ public sealed class NamedBackendEndpointsBuilder
 
     /// <summary>Enables automatic retries for transient failures on the most recently added backend.</summary>
     /// <param name="maxAttempts">Number of retry attempts for this backend, capped by the app-wide <see cref="Configuration.PortaCoreOptions.MaxRetryAttempts"/> ceiling (effective count <c>min(maxAttempts, ceiling)</c>). Default: 3</param>
-    public NamedBackendEndpointsBuilder WithRetries(int maxAttempts = 3)
-        => Mutate(e => e with { EnableRetries = true, MaxRetryAttempts = maxAttempts });
+    /// <param name="retryNonIdempotent">
+    /// Also retry <c>POST</c> and <c>PATCH</c>. Off by default: a retry after a timeout or a 5xx
+    /// may repeat a write the backend already performed. Turn it on only where the backend
+    /// deduplicates (idempotency key) or the operation is repeatable.
+    /// </param>
+    public NamedBackendEndpointsBuilder WithRetries(int maxAttempts = 3, bool retryNonIdempotent = false)
+        => Mutate(e => e with { EnableRetries = true, MaxRetryAttempts = maxAttempts, RetryNonIdempotent = retryNonIdempotent });
 
     private NamedBackendEndpointsBuilder Add(string name, string method, string url)
     {
@@ -1112,12 +1180,17 @@ public static class BackendEndpointExtensions
     /// </summary>
     /// <param name="endpoint">A configured NamedBackendEndpoint</param>
     /// <param name="maxAttempts">Number of retry attempts for this backend, capped by the app-wide <see cref="Configuration.PortaCoreOptions.MaxRetryAttempts"/> ceiling (effective count <c>min(maxAttempts, ceiling)</c>). Default: 3</param>
+    /// <param name="retryNonIdempotent">
+    /// Also retry <c>POST</c> and <c>PATCH</c>. Off by default: a retry after a timeout or a 5xx
+    /// may repeat a write the backend already performed. Turn it on only where the backend
+    /// deduplicates (idempotency key) or the operation is repeatable.
+    /// </param>
     /// <returns>The endpoint with retries enabled</returns>
     /// <example>
     /// ("FlakyApi", "GET", $"{url}/data").WithAuth(policy).WithRetries(3)
     /// </example>
-    public static NamedBackendEndpoint WithRetries(this NamedBackendEndpoint endpoint, int maxAttempts = 3)
-        => endpoint with { EnableRetries = true, MaxRetryAttempts = maxAttempts };
+    public static NamedBackendEndpoint WithRetries(this NamedBackendEndpoint endpoint, int maxAttempts = 3, bool retryNonIdempotent = false)
+        => endpoint with { EnableRetries = true, MaxRetryAttempts = maxAttempts, RetryNonIdempotent = retryNonIdempotent };
 
     /// <summary>
     /// Enables automatic retries for transient failures on this backend endpoint tuple.
@@ -1125,10 +1198,16 @@ public static class BackendEndpointExtensions
     /// </summary>
     /// <param name="endpoint">The endpoint tuple (name, method, url)</param>
     /// <param name="maxAttempts">Number of retry attempts for this backend, capped by the app-wide <see cref="Configuration.PortaCoreOptions.MaxRetryAttempts"/> ceiling (effective count <c>min(maxAttempts, ceiling)</c>). Default: 3</param>
+    /// <param name="retryNonIdempotent">
+    /// Also retry <c>POST</c> and <c>PATCH</c>. Off by default: a retry after a timeout or a 5xx
+    /// may repeat a write the backend already performed. Turn it on only where the backend
+    /// deduplicates (idempotency key) or the operation is repeatable.
+    /// </param>
     /// <returns>A configured NamedBackendEndpoint with retries enabled</returns>
     public static NamedBackendEndpoint WithRetries(
         this (string Name, string Method, string Url) endpoint,
-        int maxAttempts = 3)
+        int maxAttempts = 3,
+        bool retryNonIdempotent = false)
     {
         return new NamedBackendEndpoint
         {
@@ -1137,7 +1216,8 @@ public static class BackendEndpointExtensions
             UrlTemplate = endpoint.Url,
             BackendAuthPolicy = BackendAuthPolicies.None,
             EnableRetries = true,
-            MaxRetryAttempts = maxAttempts
+            MaxRetryAttempts = maxAttempts,
+            RetryNonIdempotent = retryNonIdempotent
         };
     }
 }

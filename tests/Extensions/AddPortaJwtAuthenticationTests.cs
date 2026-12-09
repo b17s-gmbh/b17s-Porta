@@ -38,7 +38,11 @@ public class AddPortaJwtAuthenticationTests
     public void PostConfigure_ReachesTheJwtBearerHandler()
     {
         var services = CreateServices();
-        services.AddPortaJwtAuthentication(o => o.Authority = "https://placeholder.example.com");
+        services.AddPortaJwtAuthentication(o =>
+        {
+            o.Authority = "https://placeholder.example.com";
+            o.ValidAudiences = ["api"];
+        });
 
         // Late composition, e.g. injecting the real value from a secret store.
         services.PostConfigure<JwtBearerAuthOptions>(o => o.Authority = "https://real-idp.example.com");
@@ -60,6 +64,7 @@ public class AddPortaJwtAuthenticationTests
         {
             invocations++;
             o.Authority = "https://idp.example.com";
+            o.ValidAudiences = ["api"];
         });
 
         // Registration must not eagerly invoke the lambda (the old snapshot did,

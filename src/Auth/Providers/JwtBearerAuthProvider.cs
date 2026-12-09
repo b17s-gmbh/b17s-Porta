@@ -50,12 +50,7 @@ internal sealed class JwtBearerAuthProvider(ILogger<JwtBearerAuthProvider> logge
             ExpiresAt = authResult.Properties?.ExpiresUtc
         };
 
-        // Group by type so multi-valued claims (e.g. multiple role claims) are all preserved
-        // rather than collapsed to whichever happened to be enumerated last.
-        foreach (var group in authResult.Principal.Claims.GroupBy(c => c.Type))
-        {
-            authContext.Claims[group.Key] = group.Select(c => c.Value).ToArray();
-        }
+        PrincipalClaims.CopyTo(authResult.Principal.Claims, authContext.Claims);
 
         return authContext;
     }

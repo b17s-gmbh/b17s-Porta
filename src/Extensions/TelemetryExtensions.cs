@@ -21,11 +21,11 @@ public static class TelemetryExtensions
     /// automatically, the BFF has no other always-on middleware - so request-level telemetry that
     /// spans the <em>entire</em> pipeline is opt-in via this call. When registered it emits:
     /// <list type="bullet">
-    ///   <item>the <c>bff.request</c> span (one per request, carrying <c>http.method</c>,
+    ///   <item>the <c>porta.request</c> span (one per request, carrying <c>http.method</c>,
     ///     <c>http.route</c>, and <c>http.status_code</c> tags);</item>
-    ///   <item>the <c>bff.requests.active</c> in-flight gauge;</item>
-    ///   <item>the <c>bff.request.duration</c>, <c>bff.request.size</c>, and
-    ///     <c>bff.response.size</c> metrics.</item>
+    ///   <item>the <c>porta.requests.active</c> in-flight gauge;</item>
+    ///   <item>the <c>porta.request.duration</c>, <c>porta.request.size</c>, and
+    ///     <c>porta.response.size</c> metrics.</item>
     /// </list>
     /// </para>
     /// <para>
@@ -52,5 +52,34 @@ public static class TelemetryExtensions
     {
         ArgumentNullException.ThrowIfNull(app);
         return app.UseMiddleware<PortaTelemetryMiddleware>();
+    }
+
+    /// <summary>
+    /// Subscribes the tracer provider to Porta's activity source (<c>b17s.Porta</c>). Porta
+    /// creates its spans either way; without this call no exporter ever sees them.
+    /// </summary>
+    /// <example>
+    /// <code>
+    /// builder.Services.AddOpenTelemetry()
+    ///     .WithTracing(tracing => tracing.AddPortaInstrumentation())
+    ///     .WithMetrics(metrics => metrics.AddPortaInstrumentation());
+    /// </code>
+    /// </example>
+    public static OpenTelemetry.Trace.TracerProviderBuilder AddPortaInstrumentation(
+        this OpenTelemetry.Trace.TracerProviderBuilder builder)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        return builder.AddSource(Telemetry.PortaActivitySource.ActivitySourceName);
+    }
+
+    /// <summary>
+    /// Subscribes the meter provider to Porta's meter (<c>b17s.Porta</c>). Porta records its
+    /// metrics either way; without this call no exporter ever sees them.
+    /// </summary>
+    public static OpenTelemetry.Metrics.MeterProviderBuilder AddPortaInstrumentation(
+        this OpenTelemetry.Metrics.MeterProviderBuilder builder)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        return builder.AddMeter(Telemetry.PortaActivitySource.ActivitySourceName);
     }
 }

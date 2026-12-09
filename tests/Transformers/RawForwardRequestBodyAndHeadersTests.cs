@@ -51,6 +51,32 @@ public sealed class RawForwardRequestBodyAndHeadersTests
         Assert.Equal("application/octet-stream", capture.LastContentType);
     }
 
+    [Theory]
+    // Product tokens and comments, separated by spaces: joined with commas, the backend would
+    // receive "Mozilla/5.0,(X11; Linux x86_64),AppleWebKit/537.36".
+    [InlineData("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")]
+    [InlineData("User-Agent", "curl/8.7.1")]
+    // List headers, in the spacing the header collection writes them in.
+    [InlineData("Accept", "text/html, application/json; q=0.9, */*; q=0.8")]
+    [InlineData("Accept-Language", "de-AT, de; q=0.9, en; q=0.8")]
+    [InlineData("X-Custom", "a b, c")]
+    public async Task RawForward_ForwardsAHeaderWithTheSeparatorsItsValuesHad(string name, string value)
+    {
+        var capture = new RequestCaptureHandler();
+        using var bff = await CreateBffAsync(capture, builder => builder
+            .FromGet("/proxy/items")
+            .ToBackend("GET", "https://backend.test/items")
+            .AllowAnonymous());
+        var client = bff.GetTestServer().CreateClient();
+
+        var request = new HttpRequestMessage(HttpMethod.Get, "/proxy/items");
+        request.Headers.TryAddWithoutValidation(name, value);
+        var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        response.EnsureSuccessStatusCode();
+        Assert.Equal(value, capture.LastHeaders[name]);
+    }
+
     [Fact]
     public async Task RawForward_DeleteWithBody_ForwardsBody()
     {
@@ -214,10 +240,19 @@ public sealed class RawForwardRequestBodyAndHeadersTests
         public string? LastContentDisposition { get; private set; }
         public string? LastContentLanguage { get; private set; }
 
+        /// <summary>The request headers as they go on the wire: one string per header.</summary>
+        public Dictionary<string, string> LastHeaders { get; } = new(StringComparer.OrdinalIgnoreCase);
+
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
+            LastHeaders.Clear();
+            foreach (var header in request.Headers.NonValidated)
+            {
+                LastHeaders[header.Key] = header.Value.ToString();
+            }
+
             if (request.Content != null)
             {
                 LastHadContent = true;

@@ -1,3 +1,5 @@
+using Microsoft.AspNetCore.Http;
+
 namespace b17s.Porta.Auth.Tokens;
 
 /// <summary>
@@ -50,12 +52,28 @@ public readonly record struct AccessTokenResult
     /// </summary>
     public bool SessionTerminated { get; private init; }
 
+    /// <summary>
+    /// <see langword="true"/> when no refresh took place - the lock could not be taken, the IdP
+    /// could not be reached, there was no refresh token - and <see cref="AccessToken"/> is the
+    /// token the request already had, read off its per-request-cached ticket. That token can be
+    /// older than one the same request obtained earlier, so a caller that asked for a refresh
+    /// must not take it for a new one.
+    /// </summary>
+    public bool IsFallback { get; private init; }
+
     /// <summary>A result carrying no token: the request is unauthenticated or the ticket holds no access token.</summary>
     public static AccessTokenResult None => default;
 
     /// <summary>Creates a result carrying the given access token (equivalent to <see cref="None"/> when <c>null</c>).</summary>
     /// <param name="accessToken">The current access token, or <c>null</c> when none is available.</param>
     public static AccessTokenResult FromToken(string? accessToken) => new() { AccessToken = accessToken };
+
+    /// <summary>
+    /// Creates the result of a refresh that did not take place: <paramref name="accessToken"/> is
+    /// the token the request already had (see <see cref="IsFallback"/>).
+    /// </summary>
+    /// <param name="accessToken">The token the request already had, or <c>null</c> when none is available.</param>
+    public static AccessTokenResult Fallback(string? accessToken) => new() { AccessToken = accessToken, IsFallback = true };
 
     /// <summary>
     /// Creates a result carrying the full token set of the current (possibly just-rotated)
@@ -71,4 +89,19 @@ public readonly record struct AccessTokenResult
 
     /// <summary>Creates the fail-closed result: the refresh token was rejected and the session has been signed out.</summary>
     public static AccessTokenResult SignedOut() => new() { SessionTerminated = true };
+}
+
+/// <summary>
+/// Per-request record that the refresh path signed the session out (the IdP rejected its refresh
+/// token). <c>HttpContext.User</c> was populated before that happened and stays authenticated for
+/// the rest of the request, so the identity gate alone cannot see it; endpoints that require a
+/// user check this as well and answer 401.
+/// </summary>
+internal static class SessionTermination
+{
+    private static readonly object Key = new();
+
+    public static void Mark(HttpContext context) => context.Items[Key] = true;
+
+    public static bool IsTerminated(HttpContext context) => context.Items.ContainsKey(Key);
 }

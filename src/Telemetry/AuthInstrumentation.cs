@@ -8,8 +8,8 @@ namespace b17s.Porta.Telemetry;
 
 /// <summary>
 /// Shared instrumentation for the <see cref="IAuthenticationProvider"/> resolution step. Emits the
-/// <c>bff.authentication</c> span and the <c>bff.auth.*</c> metrics (<c>bff.auth.duration</c>,
-/// <c>bff.auth.successes</c>, <c>bff.auth.failures</c>) around an auth-context resolution so the
+/// <c>porta.authentication</c> span and the <c>porta.auth.*</c> metrics (<c>porta.auth.duration</c>,
+/// <c>porta.auth.successes</c>, <c>porta.auth.failures</c>) around an auth-context resolution so the
 /// transformer and raw-forward endpoints record identical telemetry from a single place.
 /// </summary>
 internal static class AuthInstrumentation
@@ -50,8 +50,7 @@ internal static class AuthInstrumentation
         }
         catch (Exception ex)
         {
-            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-            activity?.SetTag(PortaActivitySource.Tags.ErrorType, ex.GetType().Name);
+            activity.RecordError(ex, context.RequestServices);
             if (metrics != null)
             {
                 metrics.RecordAuthenticationDuration(stopwatch!.Elapsed.TotalMilliseconds, "unknown");

@@ -226,7 +226,7 @@ public class OidcEndpointOptionsValidationTests
 
         var ex = Assert.Throws<InvalidOperationException>(() => app.UseOidcLogin());
 
-        Assert.Contains("AddOidcEndpoints", ex.Message);
+        Assert.Contains("AddPortaOidcEndpoints", ex.Message);
     }
 
     [Fact]
@@ -252,7 +252,7 @@ public class OidcEndpointOptionsValidationTests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddDataProtection();
-        services.AddOidcEndpoints();
+        services.AddPortaOidcEndpoints();
 
         return new ApplicationBuilder(services.BuildServiceProvider());
     }
@@ -262,7 +262,7 @@ public class OidcEndpointOptionsValidationTests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddDataProtection();
-        services.AddOidcEndpoints();
+        services.AddPortaOidcEndpoints();
         services.AddSingleton<IHostEnvironment>(new TestHostEnvironment { EnvironmentName = environmentName });
 
         return new ApplicationBuilder(services.BuildServiceProvider());
@@ -282,7 +282,7 @@ public class OidcEndpointOptionsValidationTests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddDataProtection();
-        services.AddOidcEndpoints();
+        services.AddPortaOidcEndpoints();
 
         services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
             .AddCookie()

@@ -77,9 +77,11 @@ public sealed class ReferenceTokenAuthOptions
     public TimeSpan DefaultCacheDuration { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
-    /// Maximum cache duration for introspection results (default: 1 hour)
+    /// Longest time an active introspection result is cached (default: 5 minutes). A token
+    /// revoked at the IdP is accepted until its cached result runs out, so this is also the
+    /// upper bound on how long a revocation takes to reach this application.
     /// </summary>
-    public TimeSpan MaxCacheDuration { get; set; } = TimeSpan.FromHours(1);
+    public TimeSpan MaxCacheDuration { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
     /// Cache duration for negative introspection results - tokens the IdP reports as

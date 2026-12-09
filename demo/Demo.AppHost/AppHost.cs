@@ -42,10 +42,10 @@ const string BackendBasicPassword = "porta-basic-demo-secret";
 // Precomputed URL strings. (Built as plain strings so they bind to WithEnvironment's
 // string overload — an interpolated string containing an int otherwise binds to Aspire's
 // ReferenceExpression interpolation handler, which only accepts resource value-providers.)
-// IdP authorities use 127.0.0.1 (NOT 127.0.0.1) deliberately. The IdP containers run under
+// IdP authorities use 127.0.0.1 (NOT localhost) deliberately. The IdP containers run under
 // rootless Podman, which publishes their host ports on IPv4 127.0.0.1 ONLY (no [::1]). On
-// Windows + WSL2 NAT networking the browser resolves "127.0.0.1" to ::1 first, so a browser
-// navigation to http://127.0.0.1:5808x (the OIDC authorize redirect) hits an IPv6 address
+// Windows + WSL2 NAT networking the browser resolves "localhost" to ::1 first, so a browser
+// navigation to http://localhost:5808x (the OIDC authorize redirect) hits an IPv6 address
 // with no listener -> ERR_CONNECTION_REFUSED. Forcing the authority host to 127.0.0.1 keeps
 // both the browser redirect and the back-channel calls on IPv4, which WSL2 forwards. The BFF
 // itself is dual-stack, so its redirect URIs below stay on "127.0.0.1" — and MUST, because
@@ -84,6 +84,17 @@ if (Directory.Exists(sharedDir))
     try { Directory.Delete(sharedDir, recursive: true); } catch { /* best effort */ }
 }
 Directory.CreateDirectory(sharedDir);
+if (!OperatingSystem.IsWindows())
+{
+    // The Zitadel container runs as a non-root user and writes its machine key here. Under
+    // rootless Podman that user maps to a sub-uid of the host user, which cannot write to a
+    // directory created with the default mode on a Linux filesystem (on /mnt/<drive> every
+    // directory is world-writable, which is why it only shows when the repo lives in WSL).
+    File.SetUnixFileMode(sharedDir,
+        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+        UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+        UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute);
+}
 
 var machineKeyFile = Path.Combine(sharedDir, "zitadel-admin-sa.json");
 var zitadelClientFile = Path.Combine(sharedDir, "bff-zitadel-client.json");
@@ -106,6 +117,9 @@ var keycloakAdminPassword = builder.AddParameter("keycloak-admin-password", "adm
 // the browser login redirect outright — plain HTTP is the only sane demo posture here.
 var keycloak = builder.AddKeycloak("keycloak", KeycloakPort, keycloakAdmin, keycloakAdminPassword)
     .WithRealmImport("./keycloak/realms")
+    // Keycloak calls the BFF's back-channel logout endpoint at host.docker.internal (see the
+    // realm JSON). Docker Desktop provides that name; a plain Linux engine needs it mapped.
+    .WithContainerRuntimeArgs("--add-host", "host.docker.internal:host-gateway")
     // Bind the HTTP endpoint straight to the host (no Aspire DCP proxy hop). Under rootless
     // Podman the DCP proxy — a host process — can't route to the container's internal network
     // (10.89.0.0/24), so a proxied http://127.0.0.1:58080 hop returns empty replies and the
@@ -200,9 +214,11 @@ var zitadelProvisioner = builder.AddProject<Projects.Demo_ZitadelProvisioner>("z
 //
 // This is Porta's first HA prerequisite: the auth ticket store, server-side session store,
 // session-metadata index, and refresh lock all live in IDistributedCache. Both BFFs point at
-// this ONE container, so a session minted by one replica is visible to the other — exactly the
-// no-sticky-sessions posture docs/ha-deployment.md describes. Without it each BFF would fall
-// back to its own in-memory cache. Referenced by both BFFs below under the name "cache"; the
+// this ONE container, as the replicas of a real deployment would. The two BFFs here are not
+// replicas of each other, though: they are two applications against two IdPs. Each therefore
+// gets its own SessionKeys prefix and cookie name below - with shared ones, a session of one
+// would be accepted by the other (see "SessionKeys.Prefix" in docs/configuration.md). Without
+// the cache each BFF would fall back to its own in-memory cache. Referenced by both BFFs below under the name "cache"; the
 // BFF calls builder.AddRedisDistributedCache("cache") to register the client against it.
 // (Valkey speaks the Redis wire protocol, so the StackExchange.Redis client integration works
 // unchanged.) The demo's /health/ready page surfaces Porta's distributed-cache probe against it.
@@ -226,6 +242,11 @@ var backend = builder.AddProject<Projects.Demo_Api>("backend", launchProfileName
 // ---------------------------------------------------------------------------
 var bffKeycloak = builder.AddProject<Projects.Demo_Bff>("bff-keycloak", launchProfileName: null)
     .WithHttpEndpoint(port: BffKeycloakPort, isProxied: false, name: "http")
+    // Listen on every interface, not only on loopback: Keycloak delivers back-channel logout
+    // from inside its container, where the host is host.docker.internal (see the realm JSON)
+    // and a service bound to 127.0.0.1 is out of reach. Demo only - the BFF is then reachable
+    // from the local network as well.
+    .WithEndpoint("http", endpoint => endpoint.TargetHost = "0.0.0.0")
     .WithExternalHttpEndpoints()
     .WithEnvironment("ASPNETCORE_ENVIRONMENT", "Development")
     .WithEnvironment("Demo__ProviderLabel", "Keycloak")
@@ -234,10 +255,13 @@ var bffKeycloak = builder.AddProject<Projects.Demo_Bff>("bff-keycloak", launchPr
     // Service credentials the BFF presents to the backend (BackendAuthPolicies.BasicAuth).
     .WithEnvironment("BackendService__BasicAuth__Username", BackendBasicUser)
     .WithEnvironment("BackendService__BasicAuth__Password", BackendBasicPassword)
-    .WithEnvironment("OidcAuth__Authority", keycloakAuthority)
-    .WithEnvironment("OidcAuth__ClientId", "porta-bff")
-    .WithEnvironment("OidcAuth__ClientSecret", "porta-bff-secret")
-    .WithEnvironment("OidcAuth__Scope", "openid profile email")
+    .WithEnvironment("SessionAuthentication__Authority", keycloakAuthority)
+    // Two applications on one cache and one host name: separate key namespace and cookie.
+    .WithEnvironment("SessionAuthentication__SessionKeys__Prefix", "porta-keycloak")
+    .WithEnvironment("SessionAuthentication__CookieName", "__Porta-keycloak")
+    .WithEnvironment("SessionAuthentication__ClientId", "porta-bff")
+    .WithEnvironment("SessionAuthentication__ClientSecret", "porta-bff-secret")
+    .WithEnvironment("SessionAuthentication__Scope", "openid profile email")
     // Injects the "cache" connection string so AddRedisDistributedCache("cache") resolves it.
     .WithReference(cache)
     .WaitFor(cache)
@@ -256,8 +280,10 @@ var bffZitadel = builder.AddProject<Projects.Demo_Bff>("bff-zitadel", launchProf
     // Service credentials the BFF presents to the backend (BackendAuthPolicies.BasicAuth).
     .WithEnvironment("BackendService__BasicAuth__Username", BackendBasicUser)
     .WithEnvironment("BackendService__BasicAuth__Password", BackendBasicPassword)
-    .WithEnvironment("OidcAuth__Authority", zitadelAuthority)
-    .WithEnvironment("OidcAuth__Scope", "openid profile email")
+    .WithEnvironment("SessionAuthentication__Authority", zitadelAuthority)
+    .WithEnvironment("SessionAuthentication__SessionKeys__Prefix", "porta-zitadel")
+    .WithEnvironment("SessionAuthentication__CookieName", "__Porta-zitadel")
+    .WithEnvironment("SessionAuthentication__Scope", "openid profile email")
     // Injects the "cache" connection string so AddRedisDistributedCache("cache") resolves it.
     .WithReference(cache)
     .WaitFor(cache)

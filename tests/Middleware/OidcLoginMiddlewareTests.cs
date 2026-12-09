@@ -40,6 +40,61 @@ public class OidcLoginMiddlewareTests
         Assert.Equal("Invalid redirect URI", ReadErrorBody(httpContext));
     }
 
+    // An absolute target is redirected to as the caller wrote it, so a character the browser
+    // reads differently from Uri must be refused there too, not only in relative paths.
+    [Theory]
+    [InlineData("https://app.example.com/a\\b")]
+    [InlineData("https://app.example.com\\@evil.com/")]
+    [InlineData("https://app.example.com/\t/evil.com")]
+    [InlineData("https://app.example.com/a\u0001b")]
+    public async Task InvokeAsync_AllowListedAbsoluteRedirectWithUnsafeCharacter_Returns400(string redirectUri)
+    {
+        var (middleware, httpContext, fakeAuth) = CreateScenarioWithFakeAuth(
+            redirectUri,
+            new OidcLoginOptions { RequireSignedReturnUrl = false, AllowedRedirectHosts = ["app.example.com"] },
+            authenticated: true);
+
+        await middleware.InvokeAsync(httpContext);
+
+        Assert.Equal(400, httpContext.Response.StatusCode);
+        Assert.Equal("Invalid redirect URI", ReadErrorBody(httpContext));
+        Assert.Equal(0, fakeAuth.ChallengeCalls);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_AllowListedAbsoluteRedirect_TriggersChallenge()
+    {
+        var (middleware, httpContext, fakeAuth) = CreateScenarioWithFakeAuth(
+            "https://app.example.com/a/b?x=%5C",
+            new OidcLoginOptions { RequireSignedReturnUrl = false, AllowedRedirectHosts = ["app.example.com"] },
+            authenticated: true);
+
+        await middleware.InvokeAsync(httpContext);
+
+        Assert.Equal(1, fakeAuth.ChallengeCalls);
+        Assert.Equal("https://app.example.com/a/b?x=%5C", fakeAuth.LastChallengeProperties?.RedirectUri);
+    }
+
+    [Theory]
+    [InlineData("https://app.example.com/a\\b")]
+    [InlineData("https://app.example.com/\t/evil.com")]
+    public async Task SignReturnUrlEndpoint_AllowListedAbsoluteTargetWithUnsafeCharacter_Returns400(string redirectUri)
+    {
+        var protector = new ReturnUrlProtector(new EphemeralDataProtectionProvider(), NullLogger<ReturnUrlProtector>.Instance);
+        var (middleware, httpContext, _) = CreateWithProtector(
+            queryString: new Dictionary<string, string> { ["redirect_uri"] = redirectUri },
+            new OidcLoginOptions { AllowedRedirectHosts = ["app.example.com"] },
+            protector,
+            authenticated: true,
+            path: "/bff/login/sign-return-url",
+            method: "POST");
+
+        await middleware.InvokeAsync(httpContext);
+
+        Assert.Equal(400, httpContext.Response.StatusCode);
+        Assert.Equal("Invalid redirect URI", ReadErrorBody(httpContext));
+    }
+
     [Theory]
     [InlineData("/normal/path")]
     [InlineData("/")]

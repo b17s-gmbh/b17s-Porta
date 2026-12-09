@@ -16,13 +16,11 @@ namespace b17s.Porta.Auth.Providers;
 /// </summary>
 internal sealed class SessionAuthProvider(
     IAccessTokenRefreshService accessTokenRefresh,
-    ITokenRefreshService tokenRefreshService,
     IApiTokenService apiTokenService,
     ILogger<SessionAuthProvider> logger,
-    TimeProvider? timeProvider = null) : IAuthenticationProvider
+    IHttpContextAccessor? httpContextAccessor = null) : IAuthenticationProvider
 {
     private const string CookieScheme = CookieAuthenticationDefaults.AuthenticationScheme;
-    private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
 
     /// <inheritdoc/>
     public async Task<AuthenticationContext> GetAuthContextAsync(HttpContext context, CancellationToken cancellationToken = default)
@@ -56,23 +54,26 @@ internal sealed class SessionAuthProvider(
             AccessToken = refreshResult.AccessToken ?? properties.GetTokenValue("access_token"),
             RefreshToken = refreshResult.RefreshToken ?? properties.GetTokenValue("refresh_token"),
             IdToken = refreshResult.IdToken ?? properties.GetTokenValue("id_token"),
-            ExpiresAt = refreshResult.ExpiresAt ?? ParseExpiresAt(properties.GetTokenValue("expires_at")),
+            ExpiresAt = refreshResult.ExpiresAt ?? TokenExpiry.Parse(properties.GetTokenValue("expires_at")),
         };
 
         if (auth.Principal?.Identity?.IsAuthenticated == true)
         {
-            // Group by type so multi-valued claims (e.g. multiple role claims) are all preserved
-            // rather than collapsed to whichever happened to be enumerated last.
-            foreach (var group in auth.Principal.Claims.GroupBy(c => c.Type))
-            {
-                authContext.Claims[group.Key] = group.Select(c => c.Value).ToArray();
-            }
+            PrincipalClaims.CopyTo(auth.Principal.Claims, authContext.Claims);
         }
 
         return authContext;
     }
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// The refresh goes through <see cref="IAccessTokenRefreshService"/>, which holds the per-user
+    /// lock and writes the rotated tokens back to the session. Calling the IdP directly from here
+    /// would consume the refresh token without persisting its successor: with refresh-token
+    /// rotation the session then holds a dead token and ends at the next refresh. That write-back
+    /// needs the current request, so outside of one this returns <see langword="null"/> without
+    /// contacting the IdP.
+    /// </remarks>
     public async Task<AuthenticationContext?> RefreshAsync(AuthenticationContext current, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrEmpty(current.RefreshToken))
@@ -81,31 +82,50 @@ internal sealed class SessionAuthProvider(
             return null;
         }
 
+        var httpContext = httpContextAccessor?.HttpContext;
+        if (httpContext is null)
+        {
+            logger.RefreshFailed("no current request to persist the rotated tokens to");
+            return null;
+        }
+
         try
         {
-            var result = await tokenRefreshService.RefreshAsync(current.RefreshToken, cancellationToken);
-            if (result.Response is null)
+            var result = await accessTokenRefresh.ForceRefreshTokensAsync(httpContext, current.AccessToken);
+            if (result.SessionTerminated)
             {
-                logger.RefreshFailed(result.IsInvalidGrant ? "invalid_grant (refresh token rejected)" : "service returned null");
+                logger.RefreshFailed("session terminated (refresh token rejected or session ended)");
                 return null;
             }
 
-            var response = result.Response;
+            // When no refresh took place the refresh service hands back the token off the
+            // request's cached ticket, which can be older than current.AccessToken (rotated
+            // earlier in this request) and so differ from it without being new. An
+            // implementation that does not mark its fallbacks returns the token it started
+            // with; only a different token is a refresh there.
+            if (result.IsFallback
+                || string.IsNullOrEmpty(result.AccessToken)
+                || string.Equals(result.AccessToken, current.AccessToken, StringComparison.Ordinal))
+            {
+                logger.RefreshFailed("no new access token obtained");
+                return null;
+            }
 
-            logger.SessionRefreshSucceeded(response.ExpiresIn);
+            logger.SessionRefreshSucceeded(result.ExpiresAt);
 
             return new AuthenticationContext
             {
-                AccessToken = response.AccessToken,
-                RefreshToken = response.RefreshToken,
-                IdToken = response.IdToken,
-                ExpiresAt = _timeProvider.GetUtcNow().AddSeconds(response.ExpiresIn),
+                AccessToken = result.AccessToken,
+                // Never carry the old refresh token forward: after a rotation it is dead.
+                RefreshToken = result.RefreshToken,
+                IdToken = result.IdToken ?? current.IdToken,
+                ExpiresAt = result.ExpiresAt,
                 Claims = new Dictionary<string, string[]>(current.Claims),
                 Headers = new Dictionary<string, string>(current.Headers),
                 ServiceTokens = new Dictionary<string, string>(current.ServiceTokens),
             };
         }
-        catch (Exception ex) when (!ex.IsCanceledBy(cancellationToken))
+        catch (Exception ex) when (!ex.IsCanceledBy(cancellationToken) && !ex.IsCanceledBy(httpContext.RequestAborted))
         {
             logger.SessionRefreshError(ex);
             return null;
@@ -119,13 +139,6 @@ internal sealed class SessionAuthProvider(
         await apiTokenService.InvalidateApiTokensAsync(context, cancellationToken);
     }
 
-    private static DateTimeOffset? ParseExpiresAt(string? value)
-    {
-        if (string.IsNullOrEmpty(value)) return null;
-        if (DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed)) return parsed;
-        if (long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var unixSeconds)) return DateTimeOffset.FromUnixTimeSeconds(unixSeconds);
-        return null;
-    }
 }
 
 internal static partial class SessionAuthProviderLogging
@@ -135,8 +148,8 @@ internal static partial class SessionAuthProviderLogging
     public static partial void RefreshFailed(this ILogger logger, string reason);
 
     [LoggerMessage(EventId = 13701, Level = LogLevel.Information,
-        Message = "Session token refresh successful, expires in {ExpiresIn}s")]
-    public static partial void SessionRefreshSucceeded(this ILogger logger, int expiresIn);
+        Message = "Session token refresh successful, expires at {ExpiresAt}")]
+    public static partial void SessionRefreshSucceeded(this ILogger logger, DateTimeOffset? expiresAt);
 
     [LoggerMessage(EventId = 13702, Level = LogLevel.Error,
         Message = "Session token refresh error")]

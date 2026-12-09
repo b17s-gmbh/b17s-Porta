@@ -17,7 +17,7 @@ builder.AddServiceDefaults();
 // Registers IDistributedCache backed by the Valkey container the AppHost injected the "cache"
 // connection string for. This is Porta's HA "thing #1": the auth ticket store, server-side
 // session store, and refresh lock all live in IDistributedCache. A real registration here wins
-// over Porta's in-memory fallback (order relative to AddPortaOidcAuth does not matter), so both
+// over Porta's in-memory fallback (order relative to AddPortaAuthentication does not matter), so both
 // BFF instances share one session store and the /health/ready page's distributed-cache probe
 // reports against real Valkey. Valkey speaks the Redis wire protocol, so the StackExchange.Redis
 // client integration connects to it unchanged. See docs/ha-deployment.md.
@@ -31,7 +31,7 @@ builder.AddRedisDistributedCache("cache");
 // pass it straight through as env vars. Zitadel has no realm-import equivalent, so the
 // Demo.ZitadelProvisioner creates the OIDC app at runtime and writes the resulting
 // client id/secret to a JSON file. When the AppHost points us at that file we layer it
-// over configuration so the OidcAuth section is complete before AddPortaOidcAuth binds it.
+// over configuration so the SessionAuthentication section is complete before AddPortaAuthentication binds it.
 // (The AppHost gates this BFF on the provisioner completing, so the file already exists.)
 // ---------------------------------------------------------------------------
 var clientFile = builder.Configuration["Demo:OidcClientFile"];
@@ -44,16 +44,13 @@ if (!string.IsNullOrWhiteSpace(clientFile))
 // TrustedHosts (the backend URL) comes from the PortaCore config section.
 builder.Services.AddPortaCore(builder.Configuration);
 
-// Service credentials the BFF presents to the backend for BackendAuthPolicies.BasicAuth.
-// Porta reads these from BackendServiceOptions but does not bind the section itself, so the
-// consumer wires it up. The Username/Password come from the BackendService config section
-// (supplied by the AppHost via env vars). Secret-classified - never logged.
-builder.Services.Configure<BackendServiceOptions>(
-    builder.Configuration.GetSection(BackendServiceOptions.SectionName));
+// Service credentials the BFF presents to the backend for BackendAuthPolicies.BasicAuth come
+// from the BackendService config section (supplied by the AppHost via env vars), which
+// AddPortaCore(configuration) above binds to BackendServiceOptions. Secret-classified - never logged.
 
 // Session-based OIDC authentication. Authority / ClientId / ClientSecret / cookie policy
-// all come from the OidcAuth config section (supplied per-IdP by the AppHost via env vars).
-builder.Services.AddPortaOidcAuth(builder.Configuration);
+// all come from the SessionAuthentication config section (supplied per-IdP by the AppHost via env vars).
+builder.Services.AddPortaAuthentication(builder.Configuration);
 
 // Porta's opt-in readiness health checks: idp-discovery (probes the configured IdP's discovery
 // document, bypassing the cached ConfigurationManager), distributed-cache, and data-protection.
@@ -61,7 +58,7 @@ builder.Services.AddPortaOidcAuth(builder.Configuration);
 builder.Services.AddPortaHealthChecks();
 
 // A custom transformer that aggregates two backend calls into one BFF response.
-builder.Services.AddTransformer<UserDashboardTransformer>();
+builder.Services.AddPortaTransformer<UserDashboardTransformer>();
 
 // Server-rendered landing page (Razor Pages) so the demo is clickable in a browser without a SPA.
 builder.Services.AddRazorPages();

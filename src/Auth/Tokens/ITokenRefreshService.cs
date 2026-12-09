@@ -57,4 +57,22 @@ public interface ITokenRefreshService
     /// refresh token (<c>invalid_grant</c>) from a transient outage.
     /// </returns>
     Task<RefreshTokenResult> RefreshAsync(string refreshToken, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Refreshes an access token with configuration from DI, requesting <paramref name="scope"/>
+    /// instead of the configured scope.
+    /// </summary>
+    /// <remarks>
+    /// A refresh may not ask for more than was granted with the refresh token (RFC 6749 §6). The
+    /// session refresh passes the scope the session was signed in with, so a scope added to the
+    /// configuration later does not make every existing session's refresh fail with
+    /// <c>invalid_scope</c>. The default implementation ignores <paramref name="scope"/> and calls
+    /// <see cref="RefreshAsync(string, CancellationToken)"/>, so existing implementations keep
+    /// working unchanged.
+    /// </remarks>
+    /// <param name="refreshToken">The refresh token to use</param>
+    /// <param name="scope">The scope to request; <see langword="null"/> or empty for the configured one.</param>
+    /// <param name="cancellationToken">Cancellation token tied to the inbound request lifetime</param>
+    Task<RefreshTokenResult> RefreshWithScopeAsync(string refreshToken, string? scope, CancellationToken cancellationToken = default)
+        => RefreshAsync(refreshToken, cancellationToken);
 }

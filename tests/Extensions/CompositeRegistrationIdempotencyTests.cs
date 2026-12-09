@@ -136,43 +136,21 @@ public class CompositeRegistrationIdempotencyTests
     }
 
     [Fact]
-    public async Task AddPortaOidcAuth_AfterAddPortaAuthentication_SchemesResolveWithoutDuplicates()
+    public void AddPortaAuthentication_Twice_OptionsStillCompose()
     {
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddMetrics();
 
-        services.AddPortaAuthentication();
-        services.AddPortaOidcAuth(options =>
-        {
-            options.Authority = "https://idp.example.com";
-            options.ClientId = "test-client";
-            options.ClientSecret = "test-secret";
-        });
-
-        var sp = services.BuildServiceProvider();
-
-        var schemeProvider = sp.GetRequiredService<IAuthenticationSchemeProvider>();
-        Assert.NotNull(await schemeProvider.GetSchemeAsync(CookieAuthenticationDefaults.AuthenticationScheme));
-        Assert.Single(services, d => d.ServiceType == typeof(IAuthenticationProviderRegistration));
-    }
-
-    [Fact]
-    public void AddPortaOidcAuth_Twice_OptionsStillCompose()
-    {
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.AddMetrics();
-
-        services.AddPortaOidcAuth(options =>
+        services.AddPortaAuthentication(options =>
         {
             options.Authority = "https://idp.example.com";
             options.ClientId = "test-client";
         });
-        services.AddPortaOidcAuth(options => options.ClientSecret = "test-secret");
+        services.AddPortaAuthentication(options => options.ClientSecret = "test-secret");
 
         var sp = services.BuildServiceProvider();
-        var options = sp.GetRequiredService<IOptions<OidcAuthOptions>>().Value;
+        var options = sp.GetRequiredService<IOptions<SessionAuthenticationConfiguration>>().Value;
 
         Assert.Equal("https://idp.example.com", options.Authority);
         Assert.Equal("test-client", options.ClientId);
@@ -204,19 +182,19 @@ public class CompositeRegistrationIdempotencyTests
     }
 
     [Fact]
-    public void AddReferenceTokenAuthentication_Twice_RegistersOnce()
+    public void AddPortaReferenceTokenAuthentication_Twice_RegistersOnce()
     {
         var services = new ServiceCollection();
         services.AddLogging();
 
         // Config is split across the two calls (and kept valid under the startup
         // validator) to prove later calls still compose through the options pipeline.
-        services.AddReferenceTokenAuthentication(options =>
+        services.AddPortaReferenceTokenAuthentication(options =>
         {
             options.Authority = "https://idp.example.com";
             options.ValidAudiences = ["api"];
         });
-        services.AddReferenceTokenAuthentication(options =>
+        services.AddPortaReferenceTokenAuthentication(options =>
         {
             options.ClientId = "test-client";
             options.ClientSecret = "test-secret";
@@ -235,7 +213,7 @@ public class CompositeRegistrationIdempotencyTests
     }
 
     [Fact]
-    public void AddReferenceTokenAuthentication_ConfigureResilience_ReachesIntrospectionPipeline()
+    public void AddPortaReferenceTokenAuthentication_ConfigureResilience_ReachesIntrospectionPipeline()
     {
         // The introspection client's effective timeouts live in the standard resilience
         // pipeline (AddStandardResilienceHandler resets HttpClient.Timeout to infinite),
@@ -243,7 +221,7 @@ public class CompositeRegistrationIdempotencyTests
         var services = new ServiceCollection();
         services.AddLogging();
 
-        services.AddReferenceTokenAuthentication(
+        services.AddPortaReferenceTokenAuthentication(
             options =>
             {
                 options.Authority = "https://idp.example.com";
@@ -261,17 +239,17 @@ public class CompositeRegistrationIdempotencyTests
     }
 
     [Fact]
-    public void AddReferenceTokenAuthentication_CombinedWithAddReferenceTokenService_NamedClientConfiguredOnce()
+    public void AddPortaReferenceTokenAuthentication_CombinedWithAddPortaReferenceTokenService_NamedClientConfiguredOnce()
     {
         // Both entry points used to register the introspection client independently
         // behind separate markers; combining them nested a second resilience handler
         // and doubled the Accept header. The auth path now delegates to
-        // AddReferenceTokenService, so the named client has a single owner.
+        // AddPortaReferenceTokenService, so the named client has a single owner.
         var services = new ServiceCollection();
         services.AddLogging();
 
-        services.AddReferenceTokenService();
-        services.AddReferenceTokenAuthentication(options =>
+        services.AddPortaReferenceTokenService();
+        services.AddPortaReferenceTokenAuthentication(options =>
         {
             options.Authority = "https://idp.example.com";
             options.ClientId = "test-client";

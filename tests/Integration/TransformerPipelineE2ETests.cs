@@ -112,7 +112,7 @@ public sealed class TransformerPipelineE2ETests
 
         using var bff = await new PortaTestHost()
             .WithBackend(backend)
-            .ConfigureServices(services => services.AddTransformer<UserShapingTransformer>())
+            .ConfigureServices(services => services.AddPortaTransformer<UserShapingTransformer>())
             .MapEndpoints(endpoints => endpoints
                 .MapTransformer<UserShapingTransformer, UserView>()
                 .FromGet("/api/user")
@@ -149,7 +149,7 @@ public sealed class TransformerPipelineE2ETests
 
         using var bff = await new PortaTestHost()
             .WithBackend(backend)
-            .ConfigureServices(services => services.AddTransformer<TwoBackendAggregator>())
+            .ConfigureServices(services => services.AddPortaTransformer<TwoBackendAggregator>())
             .MapEndpoints(endpoints => endpoints
                 .MapTransformer<TwoBackendAggregator, EnrichedProfile>()
                 .FromGet("/api/profile")
@@ -194,7 +194,7 @@ public sealed class TransformerPipelineE2ETests
 
         using var bff = await new PortaTestHost()
             .WithBackend(backend)
-            .ConfigureServices(services => services.AddRawForwardTransformer<DefaultRawForwardTransformer>())
+            .ConfigureServices(services => services.AddPortaRawForwardTransformer<DefaultRawForwardTransformer>())
             .MapEndpoints(endpoints => endpoints
                 .MapRawForward()
                 .FromGet("/files/blob")
@@ -238,7 +238,7 @@ public sealed class TransformerPipelineE2ETests
 
         using var bff = await new PortaTestHost()
             .WithBackend(backend)
-            .ConfigureServices(services => services.AddRawForwardTransformer<DefaultRawForwardTransformer>())
+            .ConfigureServices(services => services.AddPortaRawForwardTransformer<DefaultRawForwardTransformer>())
             .MapEndpoints(endpoints => endpoints
                 .MapRawForward()
                 .FromPost("/files")
@@ -270,7 +270,7 @@ public sealed class TransformerPipelineE2ETests
 
         using var bff = await new PortaTestHost()
             .WithBackend(backend)
-            .ConfigureServices(services => services.AddRawForwardTransformer<DefaultRawForwardTransformer>())
+            .ConfigureServices(services => services.AddPortaRawForwardTransformer<DefaultRawForwardTransformer>())
             .MapEndpoints(endpoints => endpoints
                 .MapRawForward()
                 .FromGet("/api/search")
@@ -311,7 +311,7 @@ public sealed class TransformerPipelineE2ETests
 
         using var bff = await new PortaTestHost()
             .WithBackend(backend)
-            .ConfigureServices(services => services.AddTransformer<ProductGraphQLTransformer>())
+            .ConfigureServices(services => services.AddPortaTransformer<ProductGraphQLTransformer>())
             .MapEndpoints(endpoints => endpoints
                 .MapTransformer<ProductGraphQLTransformer, BackendProduct>()
                 .FromGet("/api/products/{sku}")
@@ -454,7 +454,7 @@ public sealed class TransformerPipelineE2ETests
                 opts.RequireAuthorizationByDefault = false;
             })
             .WithAuthorization()
-            .ConfigureServices(services => services.AddTransformer<TwoBackendAggregator>())
+            .ConfigureServices(services => services.AddPortaTransformer<TwoBackendAggregator>())
             .MapEndpoints(endpoints => endpoints
                 .MapTransformer<TwoBackendAggregator, EnrichedProfile>()
                 .FromGet("/api/profile")
@@ -512,7 +512,7 @@ public sealed class TransformerPipelineE2ETests
         var startTask = new PortaTestHost()
             .ConfigureCore(opts => opts.TrustedHosts = [BackendBase])
             .WithAuthorization()
-            .ConfigureServices(services => services.AddTransformer<TwoBackendAggregator>())
+            .ConfigureServices(services => services.AddPortaTransformer<TwoBackendAggregator>())
             .MapEndpoints(endpoints => endpoints
                 .MapTransformer<TwoBackendAggregator, EnrichedProfile>()
                 .FromGet("/api/profile")
@@ -543,7 +543,7 @@ public sealed class TransformerPipelineE2ETests
             .WithAuthorization()
             .ConfigureServices(services =>
             {
-                services.AddTransformer<TwoBackendAggregator>();
+                services.AddPortaTransformer<TwoBackendAggregator>();
                 services.AddSingleton<IApiTokenService, StubApiTokenService>();
                 services.Configure<BackendServiceOptions>(
                     options => options.TokenExchangeAudiences["UserInfo"] = "user-api");

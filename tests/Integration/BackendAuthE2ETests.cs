@@ -372,7 +372,7 @@ public sealed class BackendAuthE2ETests
             .WithBackend(backend)
             .WithAuthorization()
             .ConfigureCore(opts => opts.TrustedHosts = [BackendBase])
-            .ConfigureServices(s => s.AddTransformer<ProbeAggregator>())
+            .ConfigureServices(s => s.AddPortaTransformer<ProbeAggregator>())
             .MapEndpoints(endpoints => endpoints
                 .MapTransformer<ProbeAggregator, ProbeResult>()
                 .FromGet("/api/agg")
@@ -403,7 +403,7 @@ public sealed class BackendAuthE2ETests
             .WithFakeIdp(idp)
             .WithBackend(backend)
             .WithAuthorization()
-            .ConfigureServices(s => s.AddTransformer<ProbeAggregator>())
+            .ConfigureServices(s => s.AddPortaTransformer<ProbeAggregator>())
             .MapEndpoints(endpoints => endpoints
                 .MapTransformer<ProbeAggregator, ProbeResult>()
                 .FromGet("/api/agg")
@@ -436,7 +436,7 @@ public sealed class BackendAuthE2ETests
             .WithFakeIdp(idp)
             .WithBackend(backend)
             .WithAuthorization()
-            .ConfigureServices(s => s.AddTransformer<TwoBackendAggregator>())
+            .ConfigureServices(s => s.AddPortaTransformer<TwoBackendAggregator>())
             .MapEndpoints(endpoints => endpoints
                 .MapTransformer<TwoBackendAggregator, TwoValues>()
                 .FromGet("/api/agg")
@@ -478,7 +478,10 @@ public sealed class BackendAuthE2ETests
             .WithFakeIdp(idp)
             .WithBackend(backend)
             .WithAuthorization()
-            .ConfigureServices(s => s.AddTransformer<TwoBackendAggregator>())
+            .ConfigureServices(s => s.AddPortaTransformer<TwoBackendAggregator>())
+            // Credentials the backend rejects: without any, the leg would fail before it is sent.
+            .ConfigureServices(s => s.Configure<BackendServiceOptions>(o =>
+                o.Backends["B"] = new BasicAuthOptions { Username = "svc", Password = "wrong" }))
             .MapEndpoints(endpoints => endpoints
                 .MapTransformer<TwoBackendAggregator, TwoValues>()
                 .FromGet("/api/agg")
@@ -515,7 +518,7 @@ public sealed class BackendAuthE2ETests
             .WithFakeIdp(idp)
             .WithBackend(backend)
             .WithAuthorization()
-            .ConfigureServices(s => s.AddTransformer<TwoBackendAggregator>())
+            .ConfigureServices(s => s.AddPortaTransformer<TwoBackendAggregator>())
             .MapEndpoints(endpoints => endpoints
                 .MapTransformer<TwoBackendAggregator, TwoValues>()
                 .FromGet("/api/agg")
@@ -536,6 +539,37 @@ public sealed class BackendAuthE2ETests
         Assert.Equal(1, idp.RefreshGrantCount);
         Assert.Equal(1, backend.ReceivedRequests.Count(r => r.Path == "/a"));
         Assert.Equal(1, backend.ReceivedRequests.Count(r => r.Path == "/b"));
+    }
+
+    [Fact]
+    public async Task RequireAuth_SessionSignedOutWhileResolving_Returns401_AndNeverCallsTheBackend()
+    {
+        // The identity gate sees the principal as it arrived. When resolving the auth context
+        // then finds the refresh token rejected by the IdP, the session is signed out - and a
+        // RequireAuth endpoint must stop, even one whose backend needs no user credential.
+        using var idp = new FakeIdp { InitialAccessTokenExpiresInSeconds = 1, FailRefreshGrant = true };
+        using var backend = new FakeBackend(BackendBase);
+        backend.MapGet("/data", ctx => ctx.Response.WriteAsJsonAsync(new { a = "must-not-be-served" }));
+
+        using var bff = await new PortaTestHost()
+            .WithFakeIdp(idp)
+            .WithBackend(backend)
+            .WithAuthorization()
+            .MapEndpoints(endpoints => endpoints
+                .MapPassThrough<TwoValues>()
+                .FromGet("/api/data")
+                .ToGet($"{BackendBase}/data")
+                .RequireAuth()
+                .WithBackendAuth(BackendAuthPolicies.None)
+                .Build())
+            .StartAsync();
+
+        var client = await bff.LoginAsync(idp, TestContext.Current.CancellationToken);
+        var response = await client.GetAsync("/api/data", TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.Equal(1, idp.RefreshGrantCount);
+        Assert.Empty(backend.ReceivedRequests);
     }
 
     [Fact]
@@ -592,7 +626,7 @@ public sealed class BackendAuthE2ETests
             .WithBackend(backend)
             .WithAuthorization()
             .WithSession()
-            .ConfigureServices(s => s.AddTransformer<TwoBackendAggregator>())
+            .ConfigureServices(s => s.AddPortaTransformer<TwoBackendAggregator>())
             .MapEndpoints(endpoints => endpoints
                 .MapTransformer<TwoBackendAggregator, TwoValues>()
                 .FromGet("/api/agg")

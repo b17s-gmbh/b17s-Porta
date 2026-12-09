@@ -66,29 +66,31 @@ internal sealed class DiscoveryService(
             return null;
         }
 
-        var now = _timeProvider.GetUtcNow();
-        if (_lastForcedRefresh.TryGetValue(authority, out var last) && now - last < ForcedRefreshMinInterval)
+        if (!TryClaimForcedRefresh(authority, _timeProvider.GetUtcNow()))
         {
             logger.DiscoveryForcedRefreshThrottled(authority);
             return null;
         }
 
-        _lastForcedRefresh[authority] = now;
-
         try
         {
             // One-shot fetch awaited inline: ConfigurationManager.RequestRefresh only refreshes
-            // on a background thread, but the caller needs the post-rollover keys *now*, for the
-            // retry within the same request (back-channel logout gets a single delivery attempt).
+            // on a background thread - and not at all within its RefreshInterval of the previous
+            // request - but the caller needs the post-rollover keys *now*, for the retry within
+            // the same request (back-channel logout gets a single delivery attempt).
             var config = await OpenIdConnectConfigurationRetriever.GetAsync(
                 BuildMetadataAddress(authority),
                 _documentRetriever,
                 cancellationToken);
 
-            // Drop the stale manager so every other consumer also sees post-rollover metadata
-            // on their next call (a fresh manager re-fetches inline) instead of the stale cache.
-            // Only on success - a failed refresh must keep the cached configuration usable.
-            _managers.TryRemove(authority, out _);
+            // Every other consumer must see the post-rollover metadata on its next call too, so
+            // the manager is replaced - by one that already holds what was just fetched. A
+            // manager without a configuration fetches inline on first use and throws when that
+            // fetch fails; swapping in an empty one would trade the last-known-good metadata for
+            // a fetch that may not succeed, and the trigger (a token with an unknown kid on the
+            // back-channel logout endpoint) is open to anyone. Only on success - a failed
+            // refresh keeps the current manager and its cached configuration.
+            _managers[authority] = await CreateSeededManagerAsync(authority, config);
 
             logger.DiscoveryConfigurationRefreshed(authority);
             return config;
@@ -98,6 +100,66 @@ internal sealed class DiscoveryService(
             logger.DiscoveryFailed(authority, ex);
             return null;
         }
+    }
+
+    /// <summary>
+    /// Claims the authority's forced-refresh slot for <paramref name="now"/>, or reports that the
+    /// last one is less than <see cref="ForcedRefreshMinInterval"/> ago. Compare-and-swap rather
+    /// than check-then-set: of a burst of concurrent callers exactly one gets the slot.
+    /// </summary>
+    private bool TryClaimForcedRefresh(string authority, DateTimeOffset now)
+    {
+        while (true)
+        {
+            if (_lastForcedRefresh.TryGetValue(authority, out var last))
+            {
+                if (now - last < ForcedRefreshMinInterval)
+                {
+                    return false;
+                }
+
+                if (_lastForcedRefresh.TryUpdate(authority, now, last))
+                {
+                    return true;
+                }
+            }
+            else if (_lastForcedRefresh.TryAdd(authority, now))
+            {
+                return true;
+            }
+
+            // Another caller changed the entry in between; look again.
+        }
+    }
+
+    /// <summary>
+    /// A manager whose cached configuration is <paramref name="configuration"/>. A
+    /// <see cref="ConfigurationManager{T}"/> cannot be handed a configuration, so its retriever
+    /// answers the first retrieval - made here, before the manager is published - with the one
+    /// already fetched; every later retrieval (the manager's periodic refresh) goes to the IdP.
+    /// </summary>
+    private async Task<ConfigurationManager<OpenIdConnectConfiguration>> CreateSeededManagerAsync(
+        string authority, OpenIdConnectConfiguration configuration)
+    {
+        var manager = new ConfigurationManager<OpenIdConnectConfiguration>(
+            BuildMetadataAddress(authority),
+            new SeededConfigurationRetriever(configuration),
+            _documentRetriever);
+
+        // Not the caller's token: this makes no network call, and a manager published without
+        // its configuration loaded is the very thing to avoid.
+        await manager.GetConfigurationAsync(CancellationToken.None);
+        return manager;
+    }
+
+    private sealed class SeededConfigurationRetriever(OpenIdConnectConfiguration seed) : IConfigurationRetriever<OpenIdConnectConfiguration>
+    {
+        private OpenIdConnectConfiguration? _seed = seed;
+
+        public Task<OpenIdConnectConfiguration> GetConfigurationAsync(string address, IDocumentRetriever retriever, CancellationToken cancel)
+            => Interlocked.Exchange(ref _seed, null) is { } seeded
+                ? Task.FromResult(seeded)
+                : OpenIdConnectConfigurationRetriever.GetAsync(address, retriever, cancel);
     }
 
     /// <summary>

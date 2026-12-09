@@ -794,7 +794,7 @@ public sealed class TransformerEndpointBuilderFluentTests
             ActivityStopped = a =>
             {
                 // The span now carries a fixed category name; disambiguate from other parallel
-                // transformer tests by the bff.transformation.strategy tag, not the activity name.
+                // transformer tests by the porta.transformation.strategy tag, not the activity name.
                 if (a.OperationName == PortaActivitySource.Activities.Transformation
                     && (string?)a.GetTagItem(PortaActivitySource.Tags.TransformationStrategy) == nameof(SelfWritten4xxTransformer))
                 {
@@ -835,7 +835,7 @@ public sealed class TransformerEndpointBuilderFluentTests
         Assert.Equal(403, (int)response.StatusCode);
         var span = await spanStopped.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         // Fixed category activity name - the transformer identity lives on the
-        // bff.transformation.strategy tag, never baked into the span name.
+        // porta.transformation.strategy tag, never baked into the span name.
         Assert.Equal(PortaActivitySource.Activities.Transformation, span.OperationName);
         Assert.Equal(nameof(SelfWritten4xxTransformer), span.GetTagItem(PortaActivitySource.Tags.TransformationStrategy));
         Assert.Equal(ActivityStatusCode.Error, span.Status);
@@ -856,10 +856,10 @@ public sealed class TransformerEndpointBuilderFluentTests
     [Fact]
     public void AddTransformer_RegistersScopedService()
     {
-        // AddTransformer<T>() registers the transformer scoped so it can pick up scoped deps
+        // AddPortaTransformer<T>() registers the transformer scoped so it can pick up scoped deps
         // (e.g., DbContext). If this regresses to singleton it would break per-request state.
         var services = new ServiceCollection();
-        services.AddTransformer<RecordingTransformer>();
+        services.AddPortaTransformer<RecordingTransformer>();
 
         using var provider = services.BuildServiceProvider();
         using var scope1 = provider.CreateScope();
@@ -877,7 +877,7 @@ public sealed class TransformerEndpointBuilderFluentTests
     public void AddTransformerTypes_RegistersAllTypes_AsScoped()
     {
         var services = new ServiceCollection();
-        services.AddTransformerTypes(typeof(RecordingTransformer), typeof(SecondTransformer));
+        services.AddPortaTransformerTypes(typeof(RecordingTransformer), typeof(SecondTransformer));
 
         using var provider = services.BuildServiceProvider();
         using var scope = provider.CreateScope();

@@ -58,6 +58,16 @@ internal sealed class PortaCoreOptionsValidator : IValidateOptions<PortaCoreOpti
                 "for IdP error bodies, not a streaming limit.");
         }
 
+        // TrustedHosts decides where a user's token may be sent. A pattern that names no host
+        // at all, or leaves the end of the host name open, trusts hosts nobody chose.
+        foreach (var pattern in options.TrustedHosts ?? [])
+        {
+            if (TrustedHostPatternProblem(pattern) is { } problem)
+            {
+                errors.Add($"PortaCore.TrustedHosts entry '{pattern}' {problem}");
+            }
+        }
+
         // Intentionally NOT validated:
         // - MaxRetryAttempts: a value below 1 is the documented way to disable retries
         //   app-wide; ConfigureBackendResilience models it as a never-retry predicate
@@ -69,5 +79,57 @@ internal sealed class PortaCoreOptionsValidator : IValidateOptions<PortaCoreOpti
         return errors.Count == 0
             ? ValidateOptionsResult.Success
             : ValidateOptionsResult.Fail(errors);
+    }
+
+    // Trust is decided per scheme, host and port: a request URL is reduced to those before it is
+    // compared. A pattern that names no host, or leaves the end of the host name open, trusts
+    // hosts nobody chose; one that goes on after the port matches nothing - left to the endpoint
+    // check, that would surface as "URL is not in the trusted hosts list" next to an entry that
+    // looks as if it were. A bare trailing slash is not a path and is normalised away.
+    private static string? TrustedHostPatternProblem(string? pattern)
+    {
+        if (string.IsNullOrWhiteSpace(pattern))
+        {
+            return "is empty.";
+        }
+
+        var normalized = Transformers.TrustedHostValidator.NormalizePattern(pattern);
+        var authorityStart = normalized.IndexOf("://", StringComparison.Ordinal) + 3;
+        var authorityEnd = normalized.IndexOfAny(['/', '?', '#'], authorityStart);
+        var host = authorityEnd < 0 ? normalized[authorityStart..] : normalized[authorityStart..authorityEnd];
+
+        // An IPv6 literal keeps its colons inside the brackets.
+        var portStart = host.LastIndexOf(':');
+        if (portStart > host.LastIndexOf(']'))
+        {
+            host = host[..portStart];
+        }
+
+        if (host.Length == 0)
+        {
+            return "names no host.";
+        }
+
+        if (host.Contains('*'))
+        {
+            var labels = host.Split('.');
+            if (labels.All(label => label == "*"))
+            {
+                return "consists of wildcards only and would trust every host. Name the host, or at least its domain.";
+            }
+
+            // A single-label name ('svc-*') stays inside the local network's own namespace; with
+            // more labels, a wildcard in the last one opens the pattern to any domain.
+            if (labels.Length > 1 && labels[^1].Contains('*'))
+            {
+                return "has a wildcard at the end of the host name, which matches hosts under any domain " +
+                       "('api.*' matches 'api.attacker.example'). Wildcards belong at the front: '*.example.com'.";
+            }
+        }
+
+        return authorityEnd < 0
+            ? null
+            : $"has a path, query or fragment ('{normalized[authorityEnd..]}'). Entries are matched by " +
+              $"scheme, host and port only, so this one matches no backend URL. Write '{normalized[..authorityEnd]}'.";
     }
 }

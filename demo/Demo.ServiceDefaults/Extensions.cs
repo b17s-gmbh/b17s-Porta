@@ -57,13 +57,17 @@ public static class Extensions
         builder.Services.AddOpenTelemetry()
             .WithMetrics(metrics =>
             {
-                metrics.AddAspNetCoreInstrumentation()
+                // Porta's meter and activity source are named "b17s.Porta"; a project that references
+                // the package can write metrics.AddPortaInstrumentation() / tracing.AddPortaInstrumentation().
+                metrics.AddMeter("b17s.Porta")
+                    .AddAspNetCoreInstrumentation()
                     .AddHttpClientInstrumentation()
                     .AddRuntimeInstrumentation();
             })
             .WithTracing(tracing =>
             {
                 tracing.AddSource(builder.Environment.ApplicationName)
+                    .AddSource("b17s.Porta")
                     .AddAspNetCoreInstrumentation()
                     .AddHttpClientInstrumentation();
             });

@@ -34,6 +34,13 @@ internal static class RouteUrlInterpolator
 {
     public static string Interpolate(string urlTemplate, IEnumerable<KeyValuePair<string, object?>> routeValues)
     {
+        // Endpoint builders refuse such a template at startup; this covers templates that reach
+        // the interpolator another way (hand-built named backends).
+        if (HasPlaceholderInAuthority(urlTemplate))
+        {
+            throw new InvalidOperationException(AuthorityPlaceholderMessage(urlTemplate));
+        }
+
         var url = urlTemplate;
         foreach (var (key, value) in routeValues)
         {
@@ -71,6 +78,7 @@ internal static class RouteUrlInterpolator
     /// <returns>
     /// <paramref name="url"/> with the inbound query appended: with <c>&amp;</c> when the URL already
     /// carries a query (so a second <c>?</c> is never emitted), otherwise with the leading <c>?</c> intact.
+    /// Inbound parameters named like one the URL already carries are dropped.
     /// </returns>
     public static string AppendQueryString(string url, string? inboundQueryString)
     {
@@ -79,12 +87,43 @@ internal static class RouteUrlInterpolator
             return url;
         }
 
-        // inboundQueryString includes the leading '?'. If the backend template already carries a
-        // query string, merge with '&' so we don't emit a second '?' (which yields a malformed URL
-        // and swallows the inbound params).
-        return url + (url.Contains('?', StringComparison.Ordinal)
-            ? string.Concat("&", inboundQueryString.AsSpan(1))
-            : inboundQueryString);
+        // inboundQueryString includes the leading '?'. Without a query on the backend URL there is
+        // nothing to collide with.
+        var templateQueryStart = url.IndexOf('?', StringComparison.Ordinal);
+        if (templateQueryStart < 0)
+        {
+            return url + inboundQueryString;
+        }
+
+        // The backend URL carries parameters of its own. Those are part of the endpoint's
+        // definition ("?tenant=acme", "?api-version=1"): a caller-supplied parameter of the same
+        // name would follow it in the URL, and backends that take the last value - or bind both
+        // into a list - would let the caller override or extend what the endpoint fixed. Inbound
+        // parameters with such a name are dropped; the rest are merged with '&' (never a second '?').
+        var fixedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in url.AsSpan(templateQueryStart + 1).ToString().Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            fixedNames.Add(QueryParameterName(pair));
+        }
+
+        var merged = new System.Text.StringBuilder(url);
+        foreach (var pair in inboundQueryString.AsSpan(1).ToString().Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!fixedNames.Contains(QueryParameterName(pair)))
+            {
+                merged.Append('&').Append(pair);
+            }
+        }
+
+        return merged.ToString();
+    }
+
+    // The decoded name of one raw "name=value" pair, so "ten%61nt" and "tenant" compare equal.
+    internal static string QueryParameterName(string pair)
+    {
+        var separator = pair.IndexOf('=', StringComparison.Ordinal);
+        var name = separator < 0 ? pair : pair[..separator];
+        return Uri.UnescapeDataString(name.Replace('+', ' '));
     }
 
     /// <summary>
@@ -236,6 +275,35 @@ internal static class RouteUrlInterpolator
         // authority (e.g. "@evil.com", "a/b" -> "%40evil.com", "a%2Fb").
         return Uri.EscapeDataString(value);
     }
+
+    // The authority ends at the first '/', '?' or '#': a path-less URL can still carry a
+    // query or fragment (`https://api.example.com?x={y}`), whose placeholders are fine.
+    private static readonly char[] AuthorityEndDelimiters = ['/', '?', '#'];
+
+    /// <summary>
+    /// Whether the template has a <c>{...}</c> placeholder in its scheme, host or port. Such a
+    /// template lets the caller choose where the request goes: a route value is encoded as a
+    /// path segment, which leaves a host name untouched, and <see cref="EnsureWithinTemplateBoundary"/>
+    /// has no literal authority to compare against. The request then leaves with whatever
+    /// credential the backend-auth policy attaches - the user's token, or the BFF's own API key,
+    /// Basic credentials or client-credentials token.
+    /// </summary>
+    internal static bool HasPlaceholderInAuthority(string urlTemplate)
+    {
+        var schemeEnd = urlTemplate.IndexOf("://", StringComparison.Ordinal);
+        var authorityStart = schemeEnd < 0 ? 0 : schemeEnd + 3;
+        var authorityEnd = urlTemplate.IndexOfAny(AuthorityEndDelimiters, authorityStart);
+        if (authorityEnd < 0) authorityEnd = urlTemplate.Length;
+
+        var prefix = urlTemplate[..authorityEnd];
+        return prefix.Contains('{') || prefix.Contains('}');
+    }
+
+    internal static string AuthorityPlaceholderMessage(string urlTemplate) =>
+        $"Backend URL '{urlTemplate}' contains a '{{...}}' placeholder in the scheme, host, or port. " +
+        "The destination of a backend call must be a literal value, or the caller of the endpoint decides " +
+        "where the request - and the credential attached to it - is sent. " +
+        "Move the placeholder into the path, or hard-code the host.";
 
     /// <summary>
     /// Defense-in-depth: after substitution, parse the result and verify the URI's

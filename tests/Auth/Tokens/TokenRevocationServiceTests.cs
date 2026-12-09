@@ -121,15 +121,15 @@ public sealed class TokenRevocationServiceTests
     }
 
     [Fact]
-    public async Task RevokeTokenAsync_UsesBasicAuth_WithPercentEncodedCredentials()
+    public async Task RevokeTokenAsync_AuthenticatesInTheForm_LikeTheOtherTokenEndpointCalls()
     {
-        // RFC 6749 §2.3.1: client_id and client_secret must be percent-encoded *before*
-        // forming the userid:password pair. A literal ':' or space in the secret would
-        // otherwise corrupt the credential and the IdP would reject the request.
+        // The code exchange and the refresh grant send client_id/client_secret in the form
+        // (client_secret_post). Revocation used to send Basic auth instead, which IdPs that
+        // enforce the client's registered method reject - silently, on every logout.
         var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK));
         var sut = BuildWithOptions(handler);
 
-        await sut.RevokeTokenAsync(
+        var revoked = await sut.RevokeTokenAsync(
             "tok",
             new TokenRevocationOptions
             {
@@ -139,11 +139,86 @@ public sealed class TokenRevocationServiceTests
             },
             cancellationToken: TestContext.Current.CancellationToken);
 
+        Assert.True(revoked);
+        Assert.Equal(1, handler.Calls);
+        Assert.Null(handler.LastRequest!.Headers.Authorization);
+        // The test handler decodes percent-escapes only; a form encodes the space as "+".
+        Assert.Equal("client id", handler.LastForm!["client_id"].Replace('+', ' '));
+        Assert.Equal("secret:with:colons", handler.LastForm["client_secret"]);
+    }
+
+    [Fact]
+    public async Task RevokeTokenAsync_FallsBackToBasicAuth_WithPercentEncodedCredentials_On401()
+    {
+        // For an IdP whose revocation endpoint accepts Basic only. RFC 6749 §2.3.1: client_id
+        // and client_secret must be percent-encoded *before* forming the userid:password pair.
+        // A literal ':' or space in the secret would otherwise corrupt the credential.
+        var handler = new RecordingHandler(request => new HttpResponseMessage(
+            request.Headers.Authorization is null ? HttpStatusCode.Unauthorized : HttpStatusCode.OK));
+        var sut = BuildWithOptions(handler);
+
+        var revoked = await sut.RevokeTokenAsync(
+            "tok",
+            new TokenRevocationOptions
+            {
+                RevocationEndpoint = "https://idp.test/revoke",
+                ClientId = "client id",
+                ClientSecret = "secret:with:colons",
+            },
+            cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.True(revoked);
+        Assert.Equal(2, handler.Calls);
         var auth = handler.LastRequest!.Headers.Authorization;
         Assert.NotNull(auth);
         Assert.Equal("Basic", auth!.Scheme);
         var raw = Encoding.UTF8.GetString(Convert.FromBase64String(auth.Parameter!));
         Assert.Equal("client%20id:secret%3Awith%3Acolons", raw);
+        Assert.False(handler.LastForm!.ContainsKey("client_secret"));
+    }
+
+    [Fact]
+    public async Task RevokeTokenAsync_FallsBackToBasicAuth_On400InvalidClient()
+    {
+        // RFC 6749 §5.2 lets an IdP answer invalid_client with 400 when the credentials came in
+        // the body - which is how the first attempt sends them.
+        var handler = new RecordingHandler(request => request.Headers.Authorization is null
+            ? new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent("""{"error":"invalid_client"}""", Encoding.UTF8, "application/json"),
+            }
+            : new HttpResponseMessage(HttpStatusCode.OK));
+        var sut = BuildWithOptions(handler);
+
+        var revoked = await sut.RevokeTokenAsync(
+            "tok",
+            new TokenRevocationOptions { RevocationEndpoint = "https://idp.test/revoke", ClientId = "c", ClientSecret = "s" },
+            cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.True(revoked);
+        Assert.Equal(2, handler.Calls);
+        Assert.Equal("Basic", handler.LastRequest!.Headers.Authorization?.Scheme);
+    }
+
+    [Theory]
+    [InlineData("""{"error":"invalid_request"}""")]
+    [InlineData("not json")]
+    [InlineData("")]
+    public async Task RevokeTokenAsync_Other400_IsNotRetried(string body)
+    {
+        var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent(body),
+        });
+        var sut = BuildWithOptions(handler);
+
+        var revoked = await sut.RevokeTokenAsync(
+            "tok",
+            new TokenRevocationOptions { RevocationEndpoint = "https://idp.test/revoke", ClientId = "c", ClientSecret = "s" },
+            cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.False(revoked);
+        Assert.Equal(1, handler.Calls);
     }
 
     [Fact]

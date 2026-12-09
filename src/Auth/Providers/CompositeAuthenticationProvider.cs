@@ -1,6 +1,10 @@
+using b17s.Porta.Configuration;
+
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace b17s.Porta.Auth.Providers;
 
@@ -104,18 +108,14 @@ internal sealed class CompositeAuthenticationProvider(
             return false;
         }
 
-        // Cheap heuristic: a request that also carries the cookie-auth scheme's cookie has
-        // two credential surfaces. We don't enumerate every cookie - just check whether any
-        // cookie name begins with the .AspNetCore. prefix that the cookie auth handler emits.
-        foreach (var cookie in context.Request.Cookies)
-        {
-            if (cookie.Key.StartsWith(".AspNetCore.", StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
+        // Cheap heuristic: a request that also carries the session cookie has two credential
+        // surfaces. The cookie is named by SessionAuthentication.CookieName. Matched by its exact
+        // name - a chunked cookie keeps an entry under it - and not by prefix, which would also
+        // match the ASP.NET session cookie ('{CookieName}.session').
+        var cookieName = context.RequestServices
+            .GetService<IOptions<SessionAuthenticationConfiguration>>()?.Value.CookieName;
 
-        return false;
+        return !string.IsNullOrEmpty(cookieName) && context.Request.Cookies.ContainsKey(cookieName);
     }
 }
 

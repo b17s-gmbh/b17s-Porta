@@ -23,6 +23,11 @@ public enum ContentType
 
     /// <summary>
     /// Form URL encoded content type (application/x-www-form-urlencoded).
+    /// Request bodies only. The body may be an object (one field per public property, name
+    /// camel-cased), a dictionary or other sequence of string-keyed pairs (keys sent as given),
+    /// or a <see cref="string"/> that is already form-encoded (sent unchanged). Null values are
+    /// left out, a collection value becomes one field per element, and numbers and dates are
+    /// formatted with the invariant culture.
     /// </summary>
     FormUrlEncoded
 }
@@ -199,22 +204,100 @@ internal sealed class ContentSerializer : IContentSerializer
 
     private static string SerializeFormUrlEncoded(object value, Type type)
     {
-        var properties = type.GetProperties();
+        // A string is a form body the caller encoded already. Its properties are no fields:
+        // 'Chars' is an indexer and 'Length' a number nobody meant to send.
+        if (value is string preEncoded)
+        {
+            return preEncoded;
+        }
+
         var pairs = new List<string>();
 
-        foreach (var prop in properties)
+        // Dictionaries and other sequences of string-keyed pairs (the shape FormUrlEncodedContent
+        // takes): each entry is a field, under the key exactly as given - a key is data, not a
+        // .NET member name, so it is not camel-cased.
+        if (value is System.Collections.IDictionary dictionary)
         {
-            var propValue = prop.GetValue(value);
-            if (propValue != null)
+            foreach (System.Collections.DictionaryEntry entry in dictionary)
             {
-                var key = Uri.EscapeDataString(ToCamelCase(prop.Name));
-                var val = Uri.EscapeDataString(propValue.ToString() ?? string.Empty);
-                pairs.Add($"{key}={val}");
+                AppendFormField(pairs, FormatFormValue(entry.Key), entry.Value);
+            }
+        }
+        else if (value is System.Collections.IEnumerable entries && IsStringKeyedPairSequence(value.GetType()))
+        {
+            foreach (var entry in entries)
+            {
+                var entryType = entry.GetType();
+                AppendFormField(
+                    pairs,
+                    // A null key is sent as an empty name, as FormUrlEncodedContent does.
+                    entryType.GetProperty("Key")!.GetValue(entry) as string ?? string.Empty,
+                    entryType.GetProperty("Value")!.GetValue(entry));
+            }
+        }
+        else
+        {
+            foreach (var prop in type.GetProperties())
+            {
+                // An indexer has no value without an argument (GetValue throws), a write-only
+                // property none at all.
+                if (!prop.CanRead || prop.GetIndexParameters().Length > 0)
+                {
+                    continue;
+                }
+
+                AppendFormField(pairs, ToCamelCase(prop.Name), prop.GetValue(value));
             }
         }
 
         return string.Join("&", pairs);
     }
+
+    private static bool IsStringKeyedPairSequence(Type type) =>
+        type.GetInterfaces().Any(i =>
+            i.IsGenericType
+            && i.GetGenericTypeDefinition() == typeof(IEnumerable<>)
+            && i.GetGenericArguments()[0] is { IsGenericType: true } element
+            && element.GetGenericTypeDefinition() == typeof(KeyValuePair<,>)
+            && element.GetGenericArguments()[0] == typeof(string));
+
+    private static void AppendFormField(List<string> pairs, string name, object? fieldValue)
+    {
+        // Null means "not set", as for a null property: the field is left out.
+        if (fieldValue is null)
+        {
+            return;
+        }
+
+        // A collection is sent as one field per element under the same name - the form
+        // convention for multiple values. ToString() on it would send its type name.
+        if (fieldValue is System.Collections.IEnumerable elements and not string)
+        {
+            foreach (var element in elements)
+            {
+                if (element is not null)
+                {
+                    pairs.Add($"{Uri.EscapeDataString(name)}={Uri.EscapeDataString(FormatFormValue(element))}");
+                }
+            }
+
+            return;
+        }
+
+        pairs.Add($"{Uri.EscapeDataString(name)}={Uri.EscapeDataString(FormatFormValue(fieldValue))}");
+    }
+
+    // Invariant culture: what the backend receives must not depend on the culture the BFF's
+    // host happens to run under (a decimal 1.5 was sent as "1,5" on a de-DE server). Dates and
+    // times as ISO 8601 round-trip: the invariant default is US month-first, drops the offset
+    // and kind, and cuts sub-second precision.
+    private static string FormatFormValue(object fieldValue) => fieldValue switch
+    {
+        DateTime or DateTimeOffset or DateOnly or TimeOnly =>
+            ((IFormattable)fieldValue).ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+        IFormattable formattable => formattable.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
+        _ => fieldValue.ToString() ?? string.Empty,
+    };
 
     private static string ToCamelCase(string name)
     {

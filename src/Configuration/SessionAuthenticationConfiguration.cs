@@ -49,11 +49,6 @@ public class SessionAuthenticationConfiguration
     public int SessionTimeoutInMin { get; set; } = 60;
 
     /// <summary>
-    /// Token exchange strategy
-    /// </summary>
-    public string TokenExchangeStrategy { get; set; } = "default";
-
-    /// <summary>
     /// Whether to query the OIDC UserInfo endpoint for additional claims after id_token validation.
     /// </summary>
     public bool QueryUserInfoEndpoint { get; set; } = true;
@@ -68,6 +63,11 @@ public class SessionAuthenticationConfiguration
     /// browser navigations from programmatic requests.
     /// </summary>
     public ChallengeDispatchConfiguration Challenge { get; set; } = new();
+
+    /// <summary>
+    /// Controls how a failed sign-in callback (e.g. <c>Correlation failed</c>) is answered.
+    /// </summary>
+    public SignInFailureConfiguration SignInFailure { get; set; } = new();
 
     /// <summary>
     /// Token refresh resilience configuration for retry logic and circuit breaker
@@ -105,8 +105,28 @@ public sealed class ChallengeDispatchConfiguration
     /// or to disambiguate multiple registered login endpoints.
     /// </summary>
     public string? LoginPath { get; set; }
+}
 
-    internal ChallengeDispatchConfiguration Clone() => (ChallengeDispatchConfiguration)MemberwiseClone();
+/// <summary>Controls how Porta answers a sign-in callback the OIDC handler rejected.</summary>
+public sealed class SignInFailureConfiguration
+{
+    /// <summary>
+    /// Whether a callback that fails correlation (missing, expired or already-consumed
+    /// correlation cookie) restarts the sign-in once instead of failing. The restart is a
+    /// fresh challenge; the rejected callback's <c>code</c> is never redeemed. A second
+    /// correlation failure in the same chain is terminal. Default: <see langword="true"/>.
+    /// </summary>
+    public bool RestartOnCorrelationFailure { get; set; } = true;
+
+    /// <summary>
+    /// Optional local path of the application's sign-in error page. When set, every terminal
+    /// sign-in failure redirects there with an <c>error</c> query parameter
+    /// (<c>correlation_failed</c>, <c>invalid_callback</c>, <c>access_denied</c>,
+    /// <c>idp_error</c> or <c>sign_in_failed</c>). When <see langword="null"/>, everything that
+    /// arrives through the browser is answered with a 400 problem response and a failed code
+    /// exchange or token validation (<c>sign_in_failed</c>) surfaces as an unhandled exception.
+    /// </summary>
+    public string? ErrorPath { get; set; }
 }
 
 /// <summary>Specifies how Porta responds to the default authentication challenge.</summary>
@@ -126,9 +146,23 @@ public enum ChallengeDispatchMode
 public sealed class CookieSecurityConfiguration
 {
     /// <summary>
-    /// Cookie SameSite policy
+    /// Cookie SameSite policy. Default: <see cref="SameSiteMode.Lax"/>.
     /// </summary>
-    public string SameSite { get; set; } = "Strict";
+    /// <remarks>
+    /// <para>
+    /// <c>Lax</c> sends the session cookie on top-level navigations from other sites, which is
+    /// what a sign-in needs: the redirect back from an identity provider on another site is such
+    /// a navigation, and so is a link to the application in a mail or another portal. With
+    /// <c>Strict</c> the user arrives there without a session.
+    /// </para>
+    /// <para>
+    /// The cookie is then also sent when another site navigates the user to a <c>GET</c> URL of
+    /// the application, so <c>GET</c> endpoints must not change state. Cross-site <c>POST</c>,
+    /// <c>fetch</c> and embedded requests do not carry it. Use <c>Strict</c> when the identity
+    /// provider is on the same site and no inbound links need a session.
+    /// </para>
+    /// </remarks>
+    public SameSiteMode SameSite { get; set; } = SameSiteMode.Lax;
 
     /// <summary>
     /// Whether cookie should be HTTP only
@@ -138,7 +172,7 @@ public sealed class CookieSecurityConfiguration
     /// <summary>
     /// Cookie secure policy
     /// </summary>
-    public string SecurePolicy { get; set; } = "Always";
+    public CookieSecurePolicy SecurePolicy { get; set; } = CookieSecurePolicy.Always;
 
     /// <summary>
     /// Cookie expiration time span in minutes
@@ -149,13 +183,6 @@ public sealed class CookieSecurityConfiguration
     /// Whether to use sliding expiration
     /// </summary>
     public bool SlidingExpiration { get; set; } = false;
-
-    /// <summary>
-    /// Creates a shallow-field copy. All members are value types or immutable strings,
-    /// so this is a full deep copy and prevents two registered options instances from
-    /// aliasing the same sub-object (see <see cref="b17s.Porta.Configuration.OidcAuthOptions"/>).
-    /// </summary>
-    internal CookieSecurityConfiguration Clone() => (CookieSecurityConfiguration)MemberwiseClone();
 }
 
 /// <summary>
@@ -222,12 +249,6 @@ public sealed class TokenRefreshResilienceConfiguration
     /// Maximum time to wait for IdP response
     /// </summary>
     public double RequestTimeoutSeconds { get; set; } = 10.0;
-
-    /// <summary>
-    /// Creates a full copy (all members are value types). Prevents two registered
-    /// options instances from aliasing the same sub-object.
-    /// </summary>
-    internal TokenRefreshResilienceConfiguration Clone() => (TokenRefreshResilienceConfiguration)MemberwiseClone();
 }
 
 /// <summary>
@@ -240,20 +261,22 @@ public sealed class DataProtectionConfiguration
     /// IMPORTANT: Must be identical across all BFF instances in the cluster.
     /// Change this value to rotate all encryption keys.
     ///
-    /// Default (when left empty): derived at startup from the host's entry-assembly
-    /// name plus "/Porta" - e.g. <c>"MyApp.Api/Porta"</c>. This auto-uniquifies the
-    /// purpose-string namespace so two unrelated BFFs on shared infrastructure
-    /// (same Redis, same EF store) don't collide. Set explicitly to opt out of
-    /// the auto-derivation (e.g. to keep the same value when renaming an
-    /// assembly, or to share keys across applications by design).
+    /// Default (when left empty): an application name the app set itself with
+    /// <c>AddDataProtection().SetApplicationName(...)</c> is kept. Without one, the name is
+    /// derived at startup from the host's entry-assembly name plus "/Porta" - e.g.
+    /// <c>"MyApp.Api/Porta"</c>. This auto-uniquifies the purpose-string namespace so two
+    /// unrelated BFFs on shared infrastructure (same Redis, same EF store) don't collide.
+    /// Set explicitly to pin the value regardless of either (e.g. to keep the same value when
+    /// renaming an assembly, or to share keys across applications by design).
     /// </summary>
     public string ApplicationName { get; set; } = string.Empty;
 
     /// <summary>
-    /// Number of days before keys expire and are rotated.
-    /// Default: 90 days (recommended by Microsoft)
+    /// Number of days before keys expire and are rotated. Must be at least 7.
+    /// Default: unset - the app's own <c>SetDefaultKeyLifetime(...)</c> applies, or the
+    /// Data Protection default of 90 days.
     /// </summary>
-    public int KeyLifetimeDays { get; set; } = 90;
+    public int? KeyLifetimeDays { get; set; }
 
     // Note: Redis persistence and key encryption at rest are wired explicitly via
     // the AddPortaDataProtection* / AddPortaDataProtectionWithEntityFrameworkStore
@@ -261,12 +284,6 @@ public sealed class DataProtectionConfiguration
     // for connection strings, key prefixes, and certificate thumbprints, but
     // they were never read - leaving them on the type lied to consumers that
     // configuration alone was enough to enable the corresponding behavior.
-
-    /// <summary>
-    /// Creates a full copy (all members are value types or immutable strings).
-    /// Prevents two registered options instances from aliasing the same sub-object.
-    /// </summary>
-    internal DataProtectionConfiguration Clone() => (DataProtectionConfiguration)MemberwiseClone();
 }
 
 /// <summary>
@@ -372,10 +389,4 @@ public sealed class SessionKeyConfiguration
     /// </summary>
     /// <returns>The prefixed session key for <see cref="AuthContextKey"/></returns>
     public string GetAuthContextKey() => GetFullKey(AuthContextKey);
-
-    /// <summary>
-    /// Creates a full copy (all members are immutable strings). Prevents two
-    /// registered options instances from aliasing the same sub-object.
-    /// </summary>
-    internal SessionKeyConfiguration Clone() => (SessionKeyConfiguration)MemberwiseClone();
 }

@@ -10,7 +10,7 @@ using Microsoft.Extensions.Options;
 namespace b17s.Porta.Tests.Extensions;
 
 /// <summary>
-/// M6 regression: AddOidcEndpoints used to register decoy
+/// M6 regression: AddPortaOidcEndpoints used to register decoy
 /// <c>Configure&lt;TOptions&gt;(_ =&gt; { })</c> stubs while every Use* call built its
 /// options locally - idiomatic <c>services.Configure&lt;OidcLoginOptions&gt;(...)</c>
 /// never reached the middleware. Use* now builds the effective options through
@@ -100,7 +100,7 @@ public class OidcEndpointOptionsPipelineTests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddDataProtection();
-        services.AddOidcEndpoints();
+        services.AddPortaOidcEndpoints();
         configureServices?.Invoke(services);
 
         return new ApplicationBuilder(services.BuildServiceProvider());

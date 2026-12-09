@@ -90,7 +90,8 @@ public sealed class NamedBackendEndpointAuthWiringTests
         var request = Endpoint("unknown", BackendAuthPolicies.BasicAuth).ToBackendRequest();
         using var httpRequest = new HttpRequestMessage(HttpMethod.Get, "https://backend.test/resource");
 
-        await handler.ApplyAuthAsync(httpRequest, ContextFor(request));
+        await Assert.ThrowsAsync<BackendAuthConfigurationException>(
+            () => handler.ApplyAuthAsync(httpRequest, ContextFor(request)));
 
         Assert.Null(httpRequest.Headers.Authorization);
     }

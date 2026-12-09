@@ -117,7 +117,7 @@ public abstract class AggregatingTransformer<TResponse> : MultiBackendTransforme
 
         // Opt-in, low-noise debugging aid: tag each cacheable leg's span with its cache key hash.
         // Off by default because the key is per-(route/body/user) and would otherwise add unbounded
-        // cardinality to the bff.backend span. Resolved once here (not per leg).
+        // cardinality to the porta.backend span. Resolved once here (not per leg).
         var verboseCacheTelemetry = hasCacheableLeg
             && context.TelemetryEnabled
             && (context.GetService<IOptions<PortaCoreOptions>>()?.Value.VerboseCacheTelemetry ?? false);
@@ -125,8 +125,8 @@ public abstract class AggregatingTransformer<TResponse> : MultiBackendTransforme
         var tasks = backendConfigs.Select(async config =>
         {
             // Create child span for each backend call when telemetry is enabled. Fixed category
-            // activity name (bff.backend); the aggregating transformer and the specific backend are
-            // carried on tags (aggregator.transformer, bff.backend.service) so cardinality stays bounded.
+            // activity name (porta.backend); the aggregating transformer and the specific backend are
+            // carried on tags (aggregator.transformer, porta.backend.service) so cardinality stays bounded.
             using var activity = context.TelemetryEnabled
                 ? PortaActivitySource.Source.StartActivity(
                     PortaActivitySource.Activities.BackendCall,
@@ -166,18 +166,28 @@ public abstract class AggregatingTransformer<TResponse> : MultiBackendTransforme
                 // polluting backend error metrics with non-errors.
                 throw;
             }
+            catch (InvalidRouteValueException)
+            {
+                // A route value that tried to leave the backend URL (traversal, smuggled
+                // separators) is a bad request, not a failed leg: the endpoint answers 400 rather
+                // than 200 with this leg missing.
+                throw;
+            }
             catch (Exception ex)
             {
                 LogBackendCallFailed(ex);
                 results[config.Name] = null;
                 outcomes[config.Name] = BackendCallOutcome.Threw;
 
-                // Record failure - stack trace is recorded via AddException (event-scoped,
-                // OTel semantic conventions) rather than as a high-cardinality span tag.
-                activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-                activity?.SetTag(PortaActivitySource.Tags.ErrorType, ex.GetType().Name);
-                activity?.SetTag(PortaActivitySource.Tags.ErrorMessage, ex.Message);
-                activity?.AddException(ex);
+                // Record failure. The message and the exception event (stack trace, event-scoped
+                // per OTel semantic conventions) are opt-in; see ActivityErrorExtensions.
+                var includeMessage = activity is not null
+                    && ActivityErrorExtensions.IncludeExceptionMessages(context.HttpContext.RequestServices);
+                activity.RecordError(ex, includeMessage);
+                if (includeMessage)
+                {
+                    activity?.AddException(ex);
+                }
                 activity?.SetTag("aggregator.success", false);
                 activity?.SetTag("aggregator.outcome", nameof(BackendCallOutcome.Threw));
             }
@@ -211,7 +221,23 @@ public abstract class AggregatingTransformer<TResponse> : MultiBackendTransforme
 
         // Resolve the request body once (deterministic for a given context) so it can feed both the
         // cache key and the actual call without invoking the factory twice.
-        var body = config.BodyFactory?.Invoke(context);
+        object? body;
+        if (config.GraphQL is { } graphQL)
+        {
+            // GraphQL rides POST whatever verb the endpoint was declared with (CallGraphQLAsync
+            // forces it as well); set it here so the cache key names the request actually sent.
+            backendRequest = backendRequest with { Method = "POST" };
+            body = new GraphQLRequest
+            {
+                Query = graphQL.Query,
+                Variables = graphQL.VariablesFactory?.Invoke(context),
+                OperationName = graphQL.OperationName
+            };
+        }
+        else
+        {
+            body = config.BodyFactory?.Invoke(context);
+        }
 
         activity?.SetTag("cache.enabled", config.Cache is not null);
 
@@ -244,24 +270,49 @@ public abstract class AggregatingTransformer<TResponse> : MultiBackendTransforme
         // did wait on a backend round-trip (just not its own), so a cold burst can report a few hits
         // that weren't served from a stored entry; that is the only inaccuracy in this tag.
         var factoryRan = false;
+
+        // HybridCache starts the factory on a thread-pool work item that does not carry the
+        // caller's ExecutionContext whenever the token can be cancelled - and a request's always
+        // can. The backend call depends on that context: IHttpContextAccessor (token exchange,
+        // refresh on 401, the user's claims for custom auth handlers) and Activity.Current (the
+        // backend span's parent). Capture it here and start the call under it.
+        var requestContext = ExecutionContext.Capture();
+
+        async ValueTask<object?> CallBackendAsync(CancellationToken ct)
+        {
+            factoryRan = true;
+            var result = await CallOnceAsync(config, backendRequest, body, context, ct);
+
+            // GetOrCreateAsync caches whatever the factory returns but never caches a thrown
+            // exception. Throw a sentinel on an unsuccessful response so failures/timeouts are
+            // not stored; a legitimately-null 200 payload (ReturnedNull) IS a cacheable result.
+            // For a GraphQL leg "unsuccessful" includes an HTTP 200 whose envelope carries
+            // errors: CallOnceAsync reports that as a failure, so it lands here too.
+            if (!result.IsSuccess)
+            {
+                throw new BackendNotCacheableSignal(result);
+            }
+
+            return result.Value;
+        }
+
         try
         {
             var value = await config.Cache.Invoke(
                 cache, key, opts,
-                async ct =>
+                ct =>
                 {
-                    factoryRan = true;
-                    var result = await CallOnceAsync(config, backendRequest, body, context, ct);
-
-                    // GetOrCreateAsync caches whatever the factory returns but never caches a thrown
-                    // exception. Throw a sentinel on an unsuccessful response so failures/timeouts are
-                    // not stored; a legitimately-null 200 payload (ReturnedNull) IS a cacheable result.
-                    if (!result.IsSuccess)
+                    if (requestContext is null)
                     {
-                        throw new BackendNotCacheableSignal(result);
+                        // Flow is suppressed by the caller; nothing to restore.
+                        return CallBackendAsync(ct);
                     }
 
-                    return result.Value;
+                    // An async method captures the context it is started under and resumes on it
+                    // after every await, so starting the call inside Run is enough.
+                    ValueTask<object?> call = default;
+                    ExecutionContext.Run(requestContext, _ => call = CallBackendAsync(ct), null);
+                    return call;
                 },
                 context.CancellationToken);
 
@@ -283,9 +334,20 @@ public abstract class AggregatingTransformer<TResponse> : MultiBackendTransforme
         object? body,
         TransformerContext context,
         CancellationToken cancellationToken)
-        => config.BodyFactory != null
+    {
+        // A GraphQL leg goes through CallGraphQLAsync, never the plain body call: GraphQL reports
+        // errors over HTTP 200 and wraps the payload in {"data":{...}}, so the plain call would
+        // report a resolver failure as a success and deserialize the envelope itself into the
+        // response type.
+        if (config.GraphQL is { } graphQL)
+        {
+            return graphQL.Invoke(context.BackendCaller, backendRequest, ((GraphQLRequest)body!).Variables, cancellationToken);
+        }
+
+        return config.BodyFactory != null
             ? context.BackendCaller.CallWithBodyAsync(backendRequest, body!, config.ResponseType, cancellationToken)
             : context.BackendCaller.CallAsync(backendRequest, config.ResponseType, cancellationToken);
+    }
 
     private void GuardCacheableLegIsSafe(
         BackendCallConfig config,
@@ -333,8 +395,9 @@ internal interface ICacheableLegIntrospection
 }
 
 /// <summary>
-/// Request-context-independent validation for a cacheable backend leg: the GET/HEAD(/POST for
-/// GraphQL) verb guard and the "user-varying leg must be partitioned per user" guard. Shared by the
+/// Request-context-independent validation for a cacheable backend leg: the GET/HEAD verb guard,
+/// the GraphQL pairing (<c>WithGraphQLCache</c> only on a <c>WithGraphQL</c> leg, and the reverse)
+/// and the "user-varying leg must be partitioned per user" guard. Shared by the
 /// request-time guard (<see cref="AggregatingTransformer{TResponse}"/>) and the boot-time cross-check
 /// in <c>TransformerEndpointBuilder.Build()</c> so both enforce identical rules.
 /// </summary>
@@ -347,18 +410,38 @@ internal static class BackendCacheValidation
     {
         var spec = config.Cache!;
 
+        // A GraphQL leg always rides POST, so the GET/HEAD-only WithCache(...) must not accept it
+        // on the strength of the verb the endpoint happens to declare. Checked before the verb
+        // guard so the message names the actual mistake.
+        if (!spec.AllowPost && config.GraphQL is not null)
+        {
+            throw new InvalidOperationException(
+                $"Backend leg '{config.Name}' on transformer '{transformerName}' is a GraphQL leg " +
+                "(.WithGraphQL(...)) cached with .WithCache(...). GraphQL rides POST, which .WithCache(...) " +
+                "does not cache; use WithGraphQLCache(...) for a GraphQL query leg.");
+        }
+
+        // The reverse: WithGraphQLCache(...) on a leg that posts its query through WithBody(...).
+        // Such a leg is a plain HTTP call, and GraphQL reports errors with HTTP 200 - an error
+        // response would count as a success and be cached for the whole TTL.
+        if (spec.AllowPost && config.GraphQL is null)
+        {
+            throw new InvalidOperationException(
+                $"Backend leg '{config.Name}' on transformer '{transformerName}' is cached with " +
+                "WithGraphQLCache(...) but is not declared with .WithGraphQL(...). Declare the operation " +
+                "with .WithGraphQL(query, dataPath, variables) instead of .WithBody(...).");
+        }
+
         // Only safe-by-construction read verbs may be cached. Caching a mutating verb is almost
         // always a mistake, so reject it loudly rather than silently caching writes. The verb is the
-        // endpoint's method; route interpolation never changes it. POST is allowed only for legs that
-        // opted in via WithGraphQLCache(...) (GraphQL queries ride POST).
-        if (!IsCacheableMethod(endpoint.Method, spec.AllowPost))
+        // endpoint's method; route interpolation never changes it. A WithGraphQL(...) leg is sent as
+        // POST whatever the endpoint declares, so there is no verb to check.
+        if (config.GraphQL is null && !IsCacheableMethod(endpoint.Method))
         {
-            var allowed = spec.AllowPost ? "GET, HEAD, and POST" : "GET and HEAD";
-            var api = spec.AllowPost ? "WithGraphQLCache(...)" : ".WithCache(...)";
             throw new InvalidOperationException(
                 $"Backend leg '{config.Name}' on transformer '{transformerName}' uses HTTP " +
-                $"{endpoint.Method}, which cannot be cached. {api} is only supported " +
-                $"for {allowed} legs.");
+                $"{endpoint.Method}, which cannot be cached. .WithCache(...) is only supported " +
+                "for GET and HEAD legs.");
         }
 
         // A leg that carries the user's identity to the backend returns per-user data. Sharing one
@@ -382,10 +465,9 @@ internal static class BackendCacheValidation
         }
     }
 
-    public static bool IsCacheableMethod(string method, bool allowPost)
+    public static bool IsCacheableMethod(string method)
         => string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase)
-            || (allowPost && string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase));
+            || string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>
@@ -405,30 +487,50 @@ internal static class BackendCacheKey
         // Contributors, in order: transformer name (isolates two transformers sharing a leg name),
         // leg name, HTTP method, resolved (route-interpolated) URL, optional body hash, optional
         // per-user partition, optional custom contributor.
-        var contributors = new StringBuilder()
-            .Append(transformerName).Append('|')
-            .Append(config.Name).Append('|')
-            .Append(request.Method).Append('|')
-            .Append(request.Url);
+        // Every contributor is written with its length, so no value can run into the next one
+        // and make two different inputs read the same (a subject or a custom contributor is
+        // free to contain any separator).
+        var contributors = new StringBuilder();
+        Append(contributors, 't', transformerName);
+        Append(contributors, 'n', config.Name);
+        Append(contributors, 'm', request.Method);
+        Append(contributors, 'r', request.Url);
 
-        if (config.BodyFactory != null && body != null)
+        if (body != null)
         {
-            contributors.Append("|b:").Append(HashBody(body));
+            Append(contributors, 'b', HashBody(body));
+        }
+
+        if (config.GraphQL is { } graphQL)
+        {
+            // The body covers query, variables and operation name. The data path decides which
+            // part of the response the entry holds, so a changed path must not read an entry
+            // written under the old one (a shared L2 cache during a rolling deploy).
+            Append(contributors, 'g', graphQL.DataPath);
         }
 
         if (config.Cache!.VaryByUser)
         {
             // GuardCacheableLegIsSafe has already rejected a null subject on a varyByUser leg.
-            contributors.Append("|u:").Append(context.UserId);
+            // A subject is only unique for its issuer; where several IdPs or providers sign
+            // users in, two of them can hand out the same value.
+            Append(contributors, 'i', context.GetClaim("iss"));
+            Append(contributors, 'u', context.UserId);
         }
 
         if (config.Cache.VaryBy is { } varyBy)
         {
-            contributors.Append("|c:").Append(varyBy(context));
+            Append(contributors, 'c', varyBy(context));
         }
 
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(contributors.ToString()));
         return string.Concat("porta:agg:", Convert.ToHexString(hash));
+    }
+
+    private static void Append(StringBuilder contributors, char tag, string? value)
+    {
+        value ??= string.Empty;
+        contributors.Append(tag).Append(value.Length).Append(':').Append(value).Append('|');
     }
 
     private static string HashBody(object body)
@@ -474,10 +576,89 @@ public sealed class BackendCallBuilder<TResponse>
     /// <summary>
     /// Specify a request body to send to the backend.
     /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// The leg is already declared as a GraphQL leg via <see cref="WithGraphQL"/>, which builds
+    /// the request body itself.
+    /// </exception>
     public BackendCallBuilder<TResponse> WithBody<TRequest>(Func<TransformerContext, TRequest> bodyFactory)
     {
+        if (_config.GraphQL is not null)
+        {
+            throw new InvalidOperationException(
+                $"Backend leg '{_config.Name}' is a GraphQL leg (.WithGraphQL(...)), which builds its own " +
+                "request body from the query and variables. Remove .WithBody(...).");
+        }
+
         _config.BodyFactory = ctx => bodyFactory(ctx)!;
         _config.RequestType = typeof(TRequest);
+        return this;
+    }
+
+    /// <summary>
+    /// Declare this leg as a GraphQL operation. The leg is sent as a GraphQL <c>POST</c>
+    /// (<c>{"query": ..., "variables": ..., "operationName": ...}</c>) and its response is
+    /// handled exactly like <see cref="IBackendCaller.CallGraphQLAsync{TResponse}"/>: the value
+    /// at <paramref name="dataPath"/> inside the response's <c>data</c> object is deserialized
+    /// into <typeparamref name="TResponse"/>, and a response with a non-empty <c>errors</c> array
+    /// is a failed leg (<see cref="BackendCallOutcome.Failed"/>) even though GraphQL servers
+    /// answer it with HTTP 200.
+    /// </summary>
+    /// <remarks>
+    /// Use this instead of <see cref="WithBody{TRequest}"/> for a GraphQL backend. A leg that merely posts
+    /// a <see cref="GraphQLRequest"/> through <see cref="WithBody{TRequest}"/> gets neither: the
+    /// <c>{"data":{...}}</c> envelope itself is deserialized into <typeparamref name="TResponse"/>
+    /// (yielding an all-default object) and an error response counts as a success.
+    /// </remarks>
+    /// <param name="query">The GraphQL document.</param>
+    /// <param name="dataPath">
+    /// Dot-separated path of the value to extract from the response's <c>data</c> object, e.g.
+    /// <c>"product"</c> for <c>{"data":{"product":{...}}}</c> or <c>"user.orders"</c>.
+    /// </param>
+    /// <param name="variables">
+    /// Optional factory for the operation's variables, invoked once per request. The variables
+    /// are part of the cache key when the leg is cached with <see cref="WithGraphQLCache"/>.
+    /// </param>
+    /// <param name="operationName">Optional operation name when the document holds several operations.</param>
+    /// <returns>The builder, for chaining.</returns>
+    /// <exception cref="InvalidOperationException">The leg already has a body from <see cref="WithBody{TRequest}"/>.</exception>
+    public BackendCallBuilder<TResponse> WithGraphQL(
+        string query,
+        string dataPath,
+        Func<TransformerContext, object?>? variables = null,
+        string? operationName = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(query);
+        ArgumentException.ThrowIfNullOrWhiteSpace(dataPath);
+
+        if (_config.BodyFactory is not null)
+        {
+            throw new InvalidOperationException(
+                $"Backend leg '{_config.Name}' already has a request body from .WithBody(...). A GraphQL leg " +
+                "builds its own body from the query and variables; remove .WithBody(...).");
+        }
+
+        _config.GraphQL = new GraphQLLegSpec(
+            Query: query,
+            DataPath: dataPath,
+            VariablesFactory: variables,
+            OperationName: operationName,
+            // Capture TResponse here, as BuildCacheSpec does for the cache, so the (otherwise
+            // non-generic) config can drive the strongly-typed CallGraphQLAsync<TResponse> without
+            // reflection. The leg therefore shares that method's whole envelope handling - data
+            // path extraction, the errors check, the error mapper on transport failures - rather
+            // than a second implementation of it.
+            Invoke: async (caller, request, resolvedVariables, ct) =>
+            {
+                var result = await caller.CallGraphQLAsync<TResponse>(
+                    request, query, resolvedVariables, dataPath, operationName, ct);
+
+                return result.IsSuccess
+                    ? BackendObjectResult.Success(result.Data, result.HttpStatusCode)
+                    : BackendObjectResult.Failure(
+                        result.MappedStatusCode,
+                        result.Error ?? "GraphQL operation failed",
+                        result.ErrorType);
+            });
         return this;
     }
 
@@ -537,17 +718,25 @@ public sealed class BackendCallBuilder<TResponse>
     }
 
     /// <summary>
-    /// Cache this backend leg's deserialized result like <see cref="WithCache"/>, but for a
-    /// GraphQL-over-<c>POST</c> leg. GraphQL queries ride <c>POST</c>, so the GET/HEAD-only verb guard
-    /// would otherwise reject them; this method opts the leg into <c>POST</c> caching explicitly. The
-    /// cache key incorporates the request body (the GraphQL query + variables), so different queries are
-    /// different entries automatically.
+    /// Cache this backend leg's deserialized result like <see cref="WithCache"/>, but for a GraphQL
+    /// leg declared with <see cref="WithGraphQL"/>. GraphQL queries ride <c>POST</c>, which the
+    /// GET/HEAD-only <see cref="WithCache"/> rejects; this method opts the leg into <c>POST</c>
+    /// caching explicitly. The cache key incorporates the request body (the GraphQL query, variables
+    /// and operation name) and the data path, so different queries are different entries automatically.
     /// </summary>
     /// <remarks>
+    /// <para>
+    /// Requires a leg declared with <see cref="WithGraphQL"/> (in either order): what is cached is
+    /// the value extracted at the leg's data path, and a response with a non-empty <c>errors</c>
+    /// array is a failed leg that is never stored, although it arrives with HTTP 200. On a leg
+    /// that posts its query through <see cref="WithBody{TRequest}"/> the endpoint fails at startup.
+    /// </para>
+    /// <para>
     /// CALLER RESPONSIBILITY: only cache GraphQL <b>query</b> operations. A GraphQL <c>mutation</c> also
     /// rides <c>POST</c> and Porta cannot tell the two apart by verb - caching one would cache a write.
     /// All the other <see cref="WithCache"/> rules still apply (fail-closed per-user safety, only
     /// successful responses cached, TTL as staleness bound).
+    /// </para>
     /// </remarks>
     /// <param name="ttl">Absolute time-to-live for the cached entry, and the staleness bound.</param>
     /// <param name="varyByUser">Partition the key by the authenticated subject. REQUIRED for any leg that
@@ -615,7 +804,35 @@ internal sealed class BackendCallConfig(string name, Type responseType)
     /// (the unchanged, always-live code path).
     /// </summary>
     public CacheSpec? Cache { get; set; }
+
+    /// <summary>
+    /// GraphQL declaration of the leg, or <see langword="null"/> for a plain HTTP leg. When set,
+    /// the leg is called through <see cref="IBackendCaller.CallGraphQLAsync{TResponse}"/> and
+    /// <see cref="BodyFactory"/> is unused.
+    /// </summary>
+    public GraphQLLegSpec? GraphQL { get; set; }
 }
+
+/// <summary>
+/// GraphQL declaration of a single backend leg, captured by
+/// <see cref="BackendCallBuilder{TResponse}.WithGraphQL"/>.
+/// </summary>
+/// <param name="Query">The GraphQL document.</param>
+/// <param name="DataPath">Dot-separated path of the value to extract from the response's <c>data</c>.</param>
+/// <param name="VariablesFactory">Optional per-request variables factory.</param>
+/// <param name="OperationName">Optional operation name.</param>
+/// <param name="Invoke">
+/// Strongly-typed bridge to <c>IBackendCaller.CallGraphQLAsync&lt;TResponse&gt;</c>, closed over the
+/// leg's response type at the builder call site. Takes the already-resolved variables (the same
+/// object that fed the cache key) and projects the <see cref="GraphQLResult{T}"/> onto the
+/// <see cref="BackendObjectResult"/> the aggregation works with.
+/// </param>
+internal sealed record GraphQLLegSpec(
+    string Query,
+    string DataPath,
+    Func<TransformerContext, object?>? VariablesFactory,
+    string? OperationName,
+    Func<IBackendCaller, BackendRequest, object?, CancellationToken, Task<BackendObjectResult>> Invoke);
 
 /// <summary>
 /// Caching configuration for a single backend leg, captured by
@@ -657,7 +874,7 @@ public enum BackendCallOutcome
     ReturnedNull,
     /// <summary>The call threw an exception before producing a result.</summary>
     Threw,
-    /// <summary>The call completed but the backend returned an unsuccessful response (e.g. HTTP 4xx/5xx). Distinct from <see cref="ReturnedNull"/>, which means "service has no data" rather than "service errored".</summary>
+    /// <summary>The call completed but the backend returned an unsuccessful response (e.g. HTTP 4xx/5xx, or for a GraphQL leg a response carrying <c>errors</c>). Distinct from <see cref="ReturnedNull"/>, which means "service has no data" rather than "service errored".</summary>
     Failed,
 }
 

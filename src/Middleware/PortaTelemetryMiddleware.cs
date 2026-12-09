@@ -4,6 +4,7 @@ using b17s.Porta.Configuration;
 using b17s.Porta.Telemetry;
 
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Options;
 
@@ -12,8 +13,8 @@ namespace b17s.Porta.Middleware;
 /// <summary>
 /// Opt-in request-lifecycle instrumentation. When registered (via
 /// <c>app.UsePortaTelemetry()</c>) this middleware emits, for every request that flows through it:
-/// the <c>bff.request</c> span, the <c>bff.requests.active</c> in-flight gauge, and the
-/// <c>bff.request.duration</c>, <c>bff.request.size</c>, and <c>bff.response.size</c> metrics.
+/// the <c>porta.request</c> span, the <c>porta.requests.active</c> in-flight gauge, and the
+/// <c>porta.request.duration</c>, <c>porta.request.size</c>, and <c>porta.response.size</c> metrics.
 /// <para>
 /// It is a no-op pass-through when <see cref="PortaCoreOptions.EnableTelemetry"/> is <c>false</c>,
 /// mirroring the per-endpoint instrumentation so a single switch disables all of Porta's own
@@ -53,12 +54,25 @@ internal sealed class PortaTelemetryMiddleware(RequestDelegate next, IOptions<Po
         var originalBody = context.Response.Body;
         var countingBody = new CountingStream(originalBody);
         context.Response.Body = countingBody;
+        // The feature the assignment above put in front of the original one. Its pipe writer
+        // buffers; see FlushPendingAsync.
+        var countingFeature = context.Features.Get<IHttpResponseBodyFeature>();
 
         metrics.IncrementActiveRequests();
         var stopwatch = Stopwatch.StartNew();
+        var failed = false;
         try
         {
             await next(context);
+            await FlushPendingAsync(countingFeature, context.RequestAborted);
+        }
+        catch (Exception ex) when (!(ex is OperationCanceledException && context.RequestAborted.IsCancellationRequested))
+        {
+            // The exception is still on its way to whatever turns it into a 500; at this point
+            // the response status still reads 200 unless something already set it.
+            failed = true;
+            activity?.SetTag(PortaActivitySource.Tags.ErrorType, ex.GetType().Name);
+            throw;
         }
         finally
         {
@@ -66,7 +80,9 @@ internal sealed class PortaTelemetryMiddleware(RequestDelegate next, IOptions<Po
             context.Response.Body = originalBody;
             metrics.DecrementActiveRequests();
 
-            var status = context.Response.StatusCode;
+            var status = failed && context.Response.StatusCode < 400
+                ? StatusCodes.Status500InternalServerError
+                : context.Response.StatusCode;
             // Low-cardinality route TEMPLATE (e.g. /api/users/{id}), resolved after routing ran in
             // next(). Requests that matched no route collapse to a single "unmatched" series rather
             // than emitting one time-series per concrete path.
@@ -85,6 +101,27 @@ internal sealed class PortaTelemetryMiddleware(RequestDelegate next, IOptions<Po
                 metrics.RecordRequestSize(requestSize.Value, method);
             }
             metrics.RecordResponseSize(countingBody.BytesWritten, status);
+        }
+    }
+
+    /// <summary>
+    /// Writes out what the endpoint left in the counting feature's pipe writer. Restoring
+    /// <c>Response.Body</c> discards that feature without flushing it, so bytes written with
+    /// <c>BodyWriter.GetSpan</c>/<c>Advance</c> and never flushed would be lost. Nothing is
+    /// flushed when nothing is pending: a flush starts the response, and middleware further out
+    /// (status-code pages, error handlers) may still want to write an untouched one.
+    /// </summary>
+    private static async ValueTask FlushPendingAsync(IHttpResponseBodyFeature? feature, CancellationToken cancellationToken)
+    {
+        if (feature is null || cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var writer = feature.Writer;
+        if (writer.CanGetUnflushedBytes && writer.UnflushedBytes > 0)
+        {
+            await writer.FlushAsync(cancellationToken);
         }
     }
 

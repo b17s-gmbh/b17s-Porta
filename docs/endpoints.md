@@ -1,6 +1,6 @@
 # Endpoint Configuration
 
-The BFF framework uses a fluent builder pattern for configuring endpoints. The vocabulary documented here (`FromGet/Post/...`, `FromAny`, `ToGet/Post/...`, `ToAny`, `.When(...)`, `RequireAuth/AllowAnonymous`, `WithBackendAuth/WithTokenExchange/WithRetries`, `AllowForwardingHeaders(...)`, `Build()`) is shared between `MapTransformer<...>()` and `MapPassThrough<T>()` - the examples below use `MapTransformer` but apply to both. The one exception is `ToBackends(...)`, which is only available on `MapTransformer` (multi-backend aggregation is by definition not a pass-through concern). `MapRawForward()` is a separate streaming builder with its own - smaller - surface (it shares the `FromGet/...` and `ToGet/...` verb sugar); see [Raw Forwarding](raw-forwarding.md).
+The BFF framework uses a fluent builder pattern for configuring endpoints. The vocabulary documented here (`FromGet/Post/...`, `FromAny`, `ToGet/Post/...`, `ToAny`, `.When(...)`, `RequireAuth/AllowAnonymous`, `WithBackendAuth/WithTokenExchange/WithRetries`, `AllowForwardingHeaders(...)`, `AllowForwardingQueryParameters(...)/ForwardNoQueryParameters()`, `Build()`) is shared between `MapTransformer<...>()` and `MapPassThrough<T>()` - the examples below use `MapTransformer` but apply to both. The one exception is `ToBackends(...)`, which is only available on `MapTransformer` (multi-backend aggregation is by definition not a pass-through concern). `MapRawForward()` is a separate streaming builder with its own - smaller - surface (it shares the `FromGet/...` and `ToGet/...` verb sugar); see [Raw Forwarding](raw-forwarding.md).
 
 ## Basic Endpoint Registration
 
@@ -41,7 +41,7 @@ Instead of passing the verb as a string to `.FromRoute("METHOD", pattern)` / `.T
 .ToPatch("https://backend.internal/products/{id}")
 ```
 
-Reach for the string form (`.ToBackend("HEAD", url)`) only for verbs without a shorthand. The backend helpers keep the optional `ContentType` argument: `.ToPost(url, ContentType.Xml)`. `.ToAny(url)` (method-preserving proxy) and `.ToGraphQL(url)` round out the backend vocabulary.
+Reach for the string form (`.ToBackend("HEAD", url)`) only for verbs without a shorthand. The backend helpers keep the optional `ContentType` argument: `.ToPost(url, ContentType.Xml)`. `.ToAny(url)` (method-preserving proxy) and `.ToGraphQL(...)` round out the backend vocabulary. On `MapTransformer`, `.ToGraphQL(url)` only records the GraphQL endpoint - the transformer sends the operation with `CallGraphQLAsync`. A pass-through endpoint has no transformer to do that, so `MapPassThrough` declares the operation on the builder: `.ToGraphQL(url, query, dataPath, variables?, operationName?)` (see [Transformers](transformers.md#graphql-backends)). The pass-through `.ToGraphQL(url)` without a query is obsolete: it posts an empty body.
 
 ## Wildcard HTTP Method Matching
 
@@ -153,6 +153,57 @@ app.MapTransformer<ProductsTransformer, ProductsResponse>()
   that are true at once. A single unguarded fallback alongside guarded variants is fine
 - Keep predicates simple for performance - they run on every matching request
 
+## Forwarding the Query String
+
+> **The inbound query string is forwarded by default.** A typed endpoint (`MapTransformer` /
+> `MapPassThrough`) with a single backend (`ToBackend/ToGet/.../ToAny/ToGraphQL`) appends the
+> client's **whole** query string to the backend URL - also when the backend is called with the
+> BFF's own credentials (`BasicAuth`, `ApiKey`, `ClientCredentials`). The client chooses every
+> parameter the backend sees there, except the ones the backend URL fixes itself (below).
+
+```csharp
+app.MapPassThrough<ProductsResponse>()
+    .FromGet("/api/products")
+    .ToGet("https://products-api.internal/products")
+    .Build();
+// GET /api/products?category=fruit&page=2 -> https://products-api.internal/products?category=fruit&page=2
+```
+
+Restrict it per endpoint - the counterpart of `AllowForwardingHeaders()`, which opts headers in:
+
+```csharp
+// Only the listed names are forwarded; every other parameter is dropped
+app.MapPassThrough<ProductsResponse>()
+    .FromGet("/api/products")
+    .ToGet("https://products-api.internal/products")
+    .AllowForwardingQueryParameters(["category", "page"])
+    .Build();
+// GET /api/products?category=fruit&admin=true -> https://products-api.internal/products?category=fruit
+
+// Nothing is forwarded: the backend URL is called exactly as declared
+app.MapPassThrough<ReportResponse>()
+    .FromGet("/api/reports/{id}")
+    .ToGet("https://reports.internal/reports/{id}")
+    .WithBackendAuth(BackendAuthPolicies.ClientCredentials)
+    .ForwardNoQueryParameters()
+    .Build();
+```
+
+**Rules:**
+- Without either call the whole query string is forwarded (the default, unchanged).
+- Names are compared against the decoded parameter name (`categ%6Fry` is `category`), ignoring
+  case, and as whole names: `filter` does not admit
+  `filter[status]` - list that name as well. Kept parameters are forwarded as the client sent them
+  (encoding, order, repeated values).
+- `AllowForwardingQueryParameters([])` forwards none, like `ForwardNoQueryParameters()`; calls add
+  up, so a later `AllowForwardingQueryParameters([...])` opts names back in.
+- Parameters the backend URL fixes (`.ToGet("https://api.internal/search?tenant=acme")`) are never
+  overridden: an inbound parameter of the same name (decoded, ignoring case) is dropped either way.
+- The restriction applies to the URL Porta builds for the single backend. The transformer still
+  sees every parameter in `context.QueryParameters`. Named backend legs (`ToBackends(...)`) never
+  receive the inbound query string; `AllowForwardingQueryParameters([...])` on an endpoint without
+  a single backend fails at `Build()`.
+
 ## Forwarding Client Request Headers
 
 A typed endpoint (`MapTransformer` / `MapPassThrough`) builds its backend request from scratch, so
@@ -234,9 +285,19 @@ The `ToBackends(configure => ...)` builder adds a backend per `ToGet/ToPost/...`
 
 `WithRetries(n)` retries transient backend failures (5xx, connection errors, timeouts) with exponential backoff. The count is **per endpoint** - each backend retries the number of attempts it declares. `PortaCore:MaxRetryAttempts` (default `3`) is the app-wide **ceiling**, so the effective count is `min(n, MaxRetryAttempts)`; raise the ceiling to let endpoints request more, or set it to `0` to disable retries app-wide. Endpoints that never call `WithRetries(...)` are not retried.
 
+`WithTimeout(t)` is the timeout of **one attempt** (default: `PortaCore:DefaultTimeout`). Without `WithRetries` there is one attempt, so it is also the timeout of the call. With `WithRetries(n)` an attempt that exceeds `t` is abandoned and retried like any other transient failure, and all attempts plus the back-off between them (about 2s before the first retry, growing exponentially) share a **total budget of `2 × t`**. The total bounds the call no matter how large `n` is: retries stop when it is spent, and the call ends in `504`. In practice a backend that hangs is tried twice, while fast failures (5xx, refused connections) use as many of the `n` retries as fit into the budget - with a short `t` that can be fewer than `n`, or none.
+
+Only idempotent backend methods are retried: `GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`. A timeout or a 5xx does not tell whether the backend performed the request, so repeating a `POST` or `PATCH` can execute a write twice. Where the backend deduplicates (idempotency key) or the operation is repeatable - a GraphQL query, a search sent as `POST` - opt in per endpoint:
+
+```csharp
+.ToPost("https://orders.internal/search").WithRetries(3, retryNonIdempotent: true)
+```
+
 ## Refresh-on-401 Retry
 
-A backend `401` on a `BearerToken`/`TokenExchange` endpoint triggers a one-shot user-token refresh and a single retry with the rotated token. This is **on by default** - no builder call needed - and disabled globally via `PortaCore:RefreshBackendTokenOn401 = false`. It is bounded (one refresh + one retry, skipped when the token doesn't rotate) and concurrency-safe across aggregation. See [Authentication](authentication.md#refreshing-the-user-token-on-a-backend-401) for the full behavior and caveats.
+A backend `401` on a `BearerToken`/`TokenExchange` endpoint triggers a one-shot user-token refresh and a single retry with the rotated token. This is **on by default** - no builder call needed - and disabled globally via `PortaCore:RefreshBackendTokenOn401 = false`. It is bounded (one refresh + one retry, skipped when the token doesn't rotate) and concurrency-safe across aggregation. `ClientCredentials` endpoints get the analogous one-shot retry with a freshly minted token. See [Authentication](authentication.md#refreshing-the-user-token-on-a-backend-401) for the full behavior and caveats.
+
+Raw-forward endpoints (`MapRawForward`) and `CallRawAsync` do not take part in this retry.
 
 ## Endpoint Authorization
 
@@ -295,6 +356,23 @@ Typed endpoints sit on a three-rung auth ladder:
 | `.RequireAuth(policy?)` | Always (401 without) | Any; `optional: true` is rejected (dead config - identity is always present) |
 | `.AllowAnonymousWithOptionalAuth(policy?)` | When present | Non-identity policies, plus user-identity policies **only with `optional: true`** |
 | `.AllowAnonymous()` | Never (credential-blind - `AuthContext` is always empty) | Non-identity policies only (`None`, `BasicAuth`, `ApiKey`, `ClientCredentials`) |
+
+A transformer that checks for a user itself - `AuthenticatedTransformer<...>`, or a
+`PassThroughTransformer<T>` overriding `RequiresAuthentication => true` - answers `401` whenever
+`context.UserId` is empty. What that means per rung:
+
+| Endpoint | Signed-in caller | Anonymous caller |
+|---|---|---|
+| `.RequireAuth()`, or no auth call with `RequireAuthorizationByDefault = true` (the default) | Served | `401` (endpoint) |
+| `.AllowAnonymousWithOptionalAuth()` | Served | `401` (transformer) |
+| `.AllowAnonymous()`, or no auth call with `RequireAuthorizationByDefault = false` | `401` (transformer) - credentials are never resolved | `401` (transformer) |
+
+In the last row the transformer answers `401` to everyone, signed-in callers included, because the
+endpoint never resolves credentials. Use `RequireAuth()`, or `AllowAnonymousWithOptionalAuth()` when the
+credential has no ASP.NET principal behind it (an opaque reference token, for instance) and the
+transformer is the check. Unlike these base classes, the `[RequiresAuthentication]` attribute is
+folded into the endpoint's requirement: it makes the endpoint require authentication unless
+`AllowAnonymous...()` is called, and the startup validator rejects it next to `AllowAnonymous...()`.
 
 Use `.AllowAnonymousWithOptionalAuth()` for endpoints that work for both authenticated and anonymous users:
 

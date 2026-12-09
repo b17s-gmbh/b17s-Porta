@@ -1,3 +1,7 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Serialization;
+
 using b17s.Porta.Auth.Sessions;
 using b17s.Porta.Configuration;
 using b17s.Porta.Telemetry;
@@ -67,7 +71,7 @@ internal sealed class ApiTokenService(
             return null;
         }
 
-        var cachedToken = await GetCachedApiTokenAsync(context, apiConfig, cacheOptions.CacheKey, cancellationToken);
+        var cachedToken = await GetCachedApiTokenAsync(context, apiConfig, accessToken, cacheOptions.CacheKey, cancellationToken);
 
         if (cachedToken != null)
         {
@@ -80,7 +84,7 @@ internal sealed class ApiTokenService(
                 if (refreshOptions == null)
                 {
                     logger.ApiTokenRefreshReturnedNull(apiConfig.ApiPath);
-                    await RemoveCachedApiTokenAsync(context, apiConfig, cacheOptions.CacheKey, cancellationToken);
+                    await RemoveCachedApiTokenAsync(context, apiConfig, accessToken, cacheOptions.CacheKey, cancellationToken);
                 }
                 else
                 {
@@ -88,17 +92,9 @@ internal sealed class ApiTokenService(
                     var refreshResponse = refreshResult.Response;
                     if (refreshResponse != null)
                     {
-                        var refreshedToken = new TokenExchangeResponse
-                        {
-                            AccessToken = refreshResponse.AccessToken,
-                            RefreshToken = string.IsNullOrEmpty(refreshResponse.RefreshToken)
-                                ? cachedToken.RefreshToken
-                                : refreshResponse.RefreshToken,
-                            ExpiresIn = refreshResponse.ExpiresIn,
-                            IssuedAt = _timeProvider.GetUtcNow()
-                        };
+                        var refreshedToken = ToCacheEntry(refreshResponse, fallbackRefreshToken: cachedToken.RefreshToken);
 
-                        await SetCachedApiTokenAsync(context, apiConfig, refreshedToken, cacheOptions.CacheKey, cancellationToken);
+                        await SetCachedApiTokenAsync(context, apiConfig, accessToken, refreshedToken, cacheOptions.CacheKey, cancellationToken);
 
                         logger.ApiTokenRefreshed(apiConfig.ApiPath);
                         metrics?.RecordTokenRefresh(success: true, reason: "api_token");
@@ -107,13 +103,13 @@ internal sealed class ApiTokenService(
 
                     logger.ApiTokenRefreshReturnedNull(apiConfig.ApiPath);
                     metrics?.RecordTokenRefresh(success: false, reason: "api_token");
-                    await RemoveCachedApiTokenAsync(context, apiConfig, cacheOptions.CacheKey, cancellationToken);
+                    await RemoveCachedApiTokenAsync(context, apiConfig, accessToken, cacheOptions.CacheKey, cancellationToken);
                     // Fall through to perform new token exchange
                 }
             }
             else if (!cachedToken.IsExpiredWithSkew(_refreshSkew, _timeProvider))
             {
-                var remainingTtl = (cachedToken.IssuedAt.AddSeconds(cachedToken.ExpiresIn) - _timeProvider.GetUtcNow()).TotalSeconds;
+                var remainingTtl = (cachedToken.ExpiresAt - _timeProvider.GetUtcNow()).TotalSeconds;
                 logger.ApiTokenCacheHit(apiConfig.ApiPath, remainingTtl);
                 activity?.SetTag("cache.hit", true);
                 return cachedToken.AccessToken;
@@ -132,7 +128,7 @@ internal sealed class ApiTokenService(
         {
             exchangeResult.Response.IssuedAt = _timeProvider.GetUtcNow();
 
-            await SetCachedApiTokenAsync(context, apiConfig, exchangeResult.Response, cacheOptions.CacheKey, cancellationToken);
+            await SetCachedApiTokenAsync(context, apiConfig, accessToken, ToCacheEntry(exchangeResult.Response), cacheOptions.CacheKey, cancellationToken);
 
             logger.ApiTokenExchangeCompleted(apiConfig.ApiPath, exchangeResult.Response.ExpiresIn);
             return exchangeResult.Response.AccessToken;
@@ -172,31 +168,47 @@ internal sealed class ApiTokenService(
         logger.ApiTokensInvalidated();
     }
 
-    private async Task<TokenExchangeResponse?> GetCachedApiTokenAsync(HttpContext context, ApiConfiguration apiConfig, string cacheKey, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// What is kept of a token response. The expiry is fixed here, counted from this host's
+    /// clock at the moment the response arrived - never from anything the response says about
+    /// when it was issued - and a response without <c>expires_in</c> gets the default lifetime:
+    /// with none, the entry would be expired as soon as it is written, and every backend call
+    /// would cost a token exchange and a session write.
+    /// </summary>
+    private CachedApiToken ToCacheEntry(TokenExchangeResponse response, string? fallbackRefreshToken = null) => new()
+    {
+        AccessToken = response.AccessToken,
+        RefreshToken = string.IsNullOrEmpty(response.RefreshToken)
+            ? fallbackRefreshToken ?? string.Empty
+            : response.RefreshToken,
+        ExpiresAt = _timeProvider.GetUtcNow().AddSeconds(TokenExpiry.LifetimeSeconds(response.ExpiresIn)),
+    };
+
+    private async Task<CachedApiToken?> GetCachedApiTokenAsync(HttpContext context, ApiConfiguration apiConfig, string accessToken, string cacheKey, CancellationToken cancellationToken = default)
     {
         await _cacheGate.WaitAsync(cancellationToken);
-        Dictionary<string, TokenExchangeResponse>? cache;
+        Dictionary<string, CachedApiToken>? cache;
         try
         {
-            cache = await tokenStorage.GetObjectAsync<Dictionary<string, TokenExchangeResponse>>(context, cacheKey);
+            cache = await tokenStorage.GetObjectAsync<Dictionary<string, CachedApiToken>>(context, cacheKey);
         }
         finally
         {
             _cacheGate.Release();
         }
 
-        return cache != null && cache.TryGetValue(apiConfig.ApiPath, out var value) ? value : null;
+        return cache != null && cache.TryGetValue(EntryKey(accessToken, apiConfig), out var value) ? value : null;
     }
 
-    private async Task RemoveCachedApiTokenAsync(HttpContext context, ApiConfiguration apiConfig, string cacheKey, CancellationToken cancellationToken = default)
+    private async Task RemoveCachedApiTokenAsync(HttpContext context, ApiConfiguration apiConfig, string accessToken, string cacheKey, CancellationToken cancellationToken = default)
     {
         // Drop only the failed ApiPath's entry - a single API's refresh failure must not
         // discard every other API's still-valid token in the per-session dictionary.
         await _cacheGate.WaitAsync(cancellationToken);
         try
         {
-            var cache = await tokenStorage.GetObjectAsync<Dictionary<string, TokenExchangeResponse>>(context, cacheKey);
-            if (cache != null && cache.Remove(apiConfig.ApiPath))
+            var cache = await tokenStorage.GetObjectAsync<Dictionary<string, CachedApiToken>>(context, cacheKey);
+            if (cache != null && cache.Remove(EntryKey(accessToken, apiConfig)))
             {
                 await tokenStorage.SetObjectAsync(context, cacheKey, cache);
             }
@@ -207,16 +219,24 @@ internal sealed class ApiTokenService(
         }
     }
 
-    private async Task SetCachedApiTokenAsync(HttpContext context, ApiConfiguration apiConfig, TokenExchangeResponse response, string cacheKey, CancellationToken cancellationToken = default)
+    private async Task SetCachedApiTokenAsync(HttpContext context, ApiConfiguration apiConfig, string accessToken, CachedApiToken response, string cacheKey, CancellationToken cancellationToken = default)
     {
         // Read-merge-write under the gate so concurrent legs don't clobber each other's audiences:
         // re-reading the latest dict inside the critical section is what makes the merge atomic.
         await _cacheGate.WaitAsync(cancellationToken);
         try
         {
-            var cache = await tokenStorage.GetObjectAsync<Dictionary<string, TokenExchangeResponse>>(context, cacheKey)
+            var cache = await tokenStorage.GetObjectAsync<Dictionary<string, CachedApiToken>>(context, cacheKey)
                 ?? [];
-            cache[apiConfig.ApiPath] = response;
+            // Entries exchanged from any other subject token belong to an earlier login in this
+            // browser session (or a pre-refresh token) and can never be served again.
+            var prefix = SubjectFingerprint(accessToken) + EntryKeySeparator;
+            foreach (var stale in cache.Keys.Where(k => !k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+            {
+                cache.Remove(stale);
+            }
+
+            cache[EntryKey(accessToken, apiConfig)] = response;
             await tokenStorage.SetObjectAsync(context, cacheKey, cache);
         }
         finally
@@ -224,6 +244,27 @@ internal sealed class ApiTokenService(
             _cacheGate.Release();
         }
     }
+
+    private const char EntryKeySeparator = '|';
+
+    // The cache lives in the ASP.NET session, whose cookie is independent of the auth cookie and
+    // survives logout. Keying every entry by the subject token it was exchanged from binds it to
+    // that login: a different user - or the same user after a re-login or refresh - never sees it.
+    internal static string EntryKey(string accessToken, ApiConfiguration apiConfig)
+        => SubjectFingerprint(accessToken) + EntryKeySeparator + CacheIdentity(apiConfig);
+
+    // What an exchanged token is good for: the audience and scopes it was requested with, at a
+    // given token endpoint - not the URL of the call that happened to trigger the exchange.
+    // Keyed by URL, every distinct path or query string (/orders/1, /orders/2, ...) cost its own
+    // round trip to the IdP and its own entry in the session. The path is only the fallback for
+    // callers that configure no audience.
+    private static string CacheIdentity(ApiConfiguration apiConfig)
+        => string.IsNullOrEmpty(apiConfig.ApiAudience)
+            ? "path:" + apiConfig.ApiPath
+            : $"aud:{apiConfig.ApiAudience}|scope:{apiConfig.ApiScopes}|at:{apiConfig.TokenEndpoint}";
+
+    private static string SubjectFingerprint(string accessToken)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(accessToken)), 0, 16);
 
     /// <summary>
     /// Disposes the internal semaphore that serializes access to the per-request API-token cache.
@@ -247,6 +288,32 @@ internal sealed class ApiTokenService(
             Scope = string.IsNullOrEmpty(apiConfig.ApiScopes) ? null : apiConfig.ApiScopes,
         };
     }
+}
+
+/// <summary>
+/// An exchanged API token as <see cref="ApiTokenService"/> keeps it in the session. A type of its
+/// own rather than <see cref="TokenExchangeResponse"/>: that one is read straight off
+/// token-endpoint responses, so a field stored with the cache entry would be a field an IdP
+/// response can set.
+/// </summary>
+internal sealed class CachedApiToken
+{
+    [JsonPropertyName("access_token")]
+    public string AccessToken { get; set; } = string.Empty;
+
+    [JsonPropertyName("refresh_token")]
+    public string RefreshToken { get; set; } = string.Empty;
+
+    /// <summary>
+    /// When the access token expires. An entry that states none - one written by an earlier
+    /// version - reads as expired and is replaced.
+    /// </summary>
+    [JsonPropertyName("expires_at")]
+    public DateTimeOffset ExpiresAt { get; set; }
+
+    /// <summary>Whether the token is expired, or will be within <paramref name="skew"/>.</summary>
+    public bool IsExpiredWithSkew(TimeSpan skew, TimeProvider timeProvider)
+        => timeProvider.GetUtcNow().Add(skew) >= ExpiresAt;
 }
 
 /// <summary>

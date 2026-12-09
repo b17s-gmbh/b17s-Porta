@@ -105,7 +105,7 @@ internal sealed class DataProtectionHealthCheck(
         }
         catch (Exception ex)
         {
-            HealthCheckTelemetry.CompleteProbe(activity, success: false, ex.Message);
+            HealthCheckTelemetry.FailProbe(activity, ex, serviceProvider);
             return new HealthCheckResult(
                 context.Registration.FailureStatus,
                 $"Data Protection {stage} probe failed", ex, data);

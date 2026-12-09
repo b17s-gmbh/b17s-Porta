@@ -107,6 +107,28 @@ public class ReferenceTokenAuthOptionsValidatorTests
     }
 
     [Fact]
+    public void PrivateKeyJwt_KeyLoadedForValidation_IsDisposedAgain()
+    {
+        // The validator only looks at the key; the signer that signs is loaded separately by the
+        // service. The private key it loaded used to stay in memory until finalization.
+        using var key = TestSigningKey.Rsa();
+        var options = ValidBaseline();
+        options.PrivateKeyJwt.Key = key.ZitadelKeyFile();
+        ClientAssertionSigner? loaded = null;
+        var validator = new ReferenceTokenAuthOptionsValidator
+        {
+            LoadSigner = keyOptions => loaded = ClientAssertionSigner.Load(keyOptions),
+        };
+
+        var result = validator.Validate(name: null, options);
+
+        Assert.True(result.Succeeded, string.Join("; ", result.Failures ?? []));
+        Assert.NotNull(loaded);
+        Assert.Throws<ObjectDisposedException>(
+            () => loaded!.CreateAssertion("client", "https://idp.example.com/token", DateTimeOffset.UtcNow));
+    }
+
+    [Fact]
     public void PrivateKeyJwt_ZitadelKeyFile_IsValid_WithoutClientIdOrSecret()
     {
         // The client_id comes from the Zitadel key file, so neither ClientId nor ClientSecret is needed.

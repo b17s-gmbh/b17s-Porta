@@ -82,7 +82,7 @@ internal sealed class PortaReferenceTokenHandler(
     /// Each claim is issued under the token's own <c>iss</c> (when present) rather than the default
     /// "LOCAL AUTHORITY", so policies that match on <see cref="Claim.Issuer"/> see the real issuer.
     /// </summary>
-    private static IEnumerable<Claim> ExpandClaims(IReadOnlyDictionary<string, string> claims)
+    internal static IEnumerable<Claim> ExpandClaims(IReadOnlyDictionary<string, string> claims)
     {
         // Null issuer => Claim falls back to ClaimsIdentity.DefaultIssuer ("LOCAL AUTHORITY").
         var issuer = claims.GetValueOrDefault("iss") is { Length: > 0 } iss ? iss : null;

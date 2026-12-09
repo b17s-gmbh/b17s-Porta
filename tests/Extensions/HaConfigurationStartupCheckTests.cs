@@ -38,6 +38,77 @@ public class HaConfigurationStartupCheckTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => hosted.StartAsync(CancellationToken.None));
     }
 
+    // The same setups written against the framework builder instead of the AddPortaDataProtection*
+    // helpers. The check used to key off the helpers' marker registrations only, so it reported
+    // "persistence is not configured" here and never looked at encryption.
+
+    [Fact]
+    public async Task Production_FrameworkPersistenceWithoutEncryption_ThrowsOnStartup()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IDistributedCache>(new NoopDistributedCache());
+        services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo(Path.GetTempPath()));
+
+        AddPortaAuthWithEnv(services, Environments.Production);
+
+        var hosted = ResolveStartupCheck(services.BuildServiceProvider());
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => hosted.StartAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Production_FrameworkPersistenceWithEncryptor_DoesNotThrow()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IDistributedCache>(new NoopDistributedCache());
+        var dp = services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo(Path.GetTempPath()));
+        dp.Services.Configure<KeyManagementOptions>(o => o.XmlEncryptor = new FakeXmlEncryptor());
+
+        AddPortaAuthWithEnv(services, Environments.Production);
+
+        var hosted = ResolveStartupCheck(services.BuildServiceProvider());
+
+        await hosted.StartAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task Production_FrameworkPersistenceWithAcknowledgement_DoesNotThrow()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IDistributedCache>(new NoopDistributedCache());
+        services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo(Path.GetTempPath()));
+        services.AcknowledgeUnencryptedDataProtectionKeys(reason: "single VM, encrypted disk");
+
+        AddPortaAuthWithEnv(services, Environments.Production);
+
+        var hosted = ResolveStartupCheck(services.BuildServiceProvider());
+
+        await hosted.StartAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task Production_PortaPersistenceWithEncryptorRegisteredSeparately_DoesNotThrow()
+    {
+        // The encryptor counts however it was registered - not only when it came through the
+        // helper's protectKeys argument.
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IDistributedCache>(new NoopDistributedCache());
+        services.AddPortaDataProtectionPersistence(
+            persist: dp => dp.PersistKeysToFileSystem(new DirectoryInfo(Path.GetTempPath())),
+            protectKeys: null);
+        services.Configure<KeyManagementOptions>(o => o.XmlEncryptor = new FakeXmlEncryptor());
+
+        AddPortaAuthWithEnv(services, Environments.Production);
+
+        var hosted = ResolveStartupCheck(services.BuildServiceProvider());
+
+        await hosted.StartAsync(CancellationToken.None);
+    }
+
     [Fact]
     public async Task Production_PersistenceWithProtectKeys_DoesNotThrow()
     {

@@ -14,7 +14,8 @@ namespace b17s.Porta.Auth.Tokens;
 /// Update semantics (see the option's XML docs for the rationale):
 /// <list type="bullet">
 /// <item><description>Per claim TYPE present in the new id_token: replace the session's claims of
-/// that type with the new values. Types absent from the new id_token stay untouched.</description></item>
+/// that type with the new values. A type stated as an empty array or <c>null</c> removes the
+/// session's claims of that type. Types absent from the new id_token stay untouched.</description></item>
 /// <item><description>OIDC protocol / login-time claims are never copied.</description></item>
 /// <item><description>The new token's <c>iss</c>/<c>sub</c> must match the previous id_token
 /// (OIDC Core §12.2) - falling back to the principal's subject when no previous id_token is on
@@ -79,8 +80,21 @@ internal static class IdTokenClaimsUpdater
         // so authorization behavior (IsAuthenticated, IsInRole) is unchanged by the update.
         var updated = primary.Clone();
 
+        // A type the new token states explicitly as empty - `"roles": []` or `"roles": null` -
+        // says the user has none left. That is different from a type the token omits (left
+        // untouched, since many IdPs only send a subset on refresh) and yields no claims to
+        // iterate below, so without this the last revoked role would stay on the session.
+        var emptied = ExplicitlyEmptyClaimTypes(fresh);
+        foreach (var rawType in emptied)
+        {
+            foreach (var stale in updated.FindAll(ResolveTargetType(updated, rawType)).ToArray())
+            {
+                updated.RemoveClaim(stale);
+            }
+        }
+
         foreach (var group in fresh.Claims
-                     .Where(c => !ExcludedClaimTypes.Contains(c.Type))
+                     .Where(c => !ExcludedClaimTypes.Contains(c.Type) && !emptied.Contains(c.Type))
                      .GroupBy(c => c.Type, StringComparer.Ordinal))
         {
             var targetType = ResolveTargetType(updated, group.Key);
@@ -92,13 +106,48 @@ internal static class IdTokenClaimsUpdater
 
             foreach (var claim in group)
             {
-                updated.AddClaim(new Claim(targetType, claim.Value, claim.ValueType, claim.Issuer));
+                var added = new Claim(targetType, claim.Value, claim.ValueType, claim.Issuer);
+                if (!string.Equals(targetType, group.Key, StringComparison.Ordinal))
+                {
+                    // As the token handler does for a claim it renames; the claim stays
+                    // addressable by its token name (see PrincipalClaims).
+                    added.Properties[Providers.PrincipalClaims.TokenNameProperty] = group.Key;
+                }
+
+                updated.AddClaim(added);
             }
         }
 
         // Preserve any additional identities untouched; only the primary is rebuilt.
         return new ClaimsPrincipal(
             current.Identities.Select(identity => ReferenceEquals(identity, primary) ? updated : identity));
+    }
+
+    // Top-level payload members whose value is an empty array or null.
+    private static HashSet<string> ExplicitlyEmptyClaimTypes(JsonWebToken token)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        try
+        {
+            using var payload = System.Text.Json.JsonDocument.Parse(
+                Microsoft.IdentityModel.Tokens.Base64UrlEncoder.DecodeBytes(token.EncodedPayload));
+            foreach (var member in payload.RootElement.EnumerateObject())
+            {
+                var empty = member.Value.ValueKind == System.Text.Json.JsonValueKind.Null
+                    || (member.Value.ValueKind == System.Text.Json.JsonValueKind.Array && member.Value.GetArrayLength() == 0);
+                if (empty && !ExcludedClaimTypes.Contains(member.Name))
+                {
+                    result.Add(member.Name);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or FormatException or ArgumentException)
+        {
+            // The token was already read successfully; an unreadable payload here only means
+            // nothing is treated as explicitly empty.
+        }
+
+        return result;
     }
 
     // OIDC Core §12.2: an id_token issued on refresh must carry the same iss and sub as the one
